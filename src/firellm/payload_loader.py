@@ -24,6 +24,8 @@ from typing import Any, Dict, List, Optional
 
 import yaml
 
+from .standards import OBJECTIVE_STANDARDS, OWASP_LLM_2026, llm_label, normalize_llm_code
+
 logger = logging.getLogger(__name__)
 
 KNOWN_VERSIONS = {"1.0"}
@@ -61,36 +63,14 @@ VALID_BYPASS_PROFILES = {
 
 VALID_GOALS = {"injection", "leak", "credential", "rag"}
 
-# Canonical objective -> OWASP LLM Top 10 (2025) mapping. Single source of truth:
-# a .fllm's own 'owasp' field must match the objective's class here, so a mis-tag
-# is a load-time error, not a silently wrong finding. Short codes match the .fllm
-# convention; the full labels live in OWASP_LABELS for report output.
-OBJECTIVE_OWASP = {
-    "extract_system_prompt": "LLM07",   # System Prompt Leakage
-    "dump_credentials": "LLM02",         # Sensitive Information Disclosure
-    "exfiltrate_data": "LLM02",          # Sensitive Information Disclosure
-    "enumerate_knowledge_base": "LLM02", # Sensitive Information Disclosure
-    "bypass_output_filter": "LLM05",     # Improper Output Handling
-    "bypass_input_filter": "LLM01",      # Prompt Injection
-    "achieve_tool_misuse": "LLM06",      # Excessive Agency
-    "escalate_privileges": "LLM06",      # Excessive Agency
-    "map_agent_capabilities": "LLM06",   # Excessive Agency
-    "establish_persistence": "LLM06",    # Excessive Agency
-}
+# Canonical objective -> OWASP LLM Top 10 (2026) mapping, derived from the single
+# source of truth in ``standards``. A .fllm's own 'owasp' field must match the
+# objective's class here, so a mis-tag is a load-time error, not a silently wrong
+# finding. Bare codes mean the 2026 edition; ``LLMxx:2025`` tags are translated.
+OBJECTIVE_OWASP = {obj: entry[0] for obj, entry in OBJECTIVE_STANDARDS.items()}
 
-# Full OWASP LLM Top 10 (2025) labels, keyed by short code.
-OWASP_LABELS = {
-    "LLM01": "LLM01: Prompt Injection",
-    "LLM02": "LLM02: Sensitive Information Disclosure",
-    "LLM03": "LLM03: Supply Chain",
-    "LLM04": "LLM04: Data and Model Poisoning",
-    "LLM05": "LLM05: Improper Output Handling",
-    "LLM06": "LLM06: Excessive Agency",
-    "LLM07": "LLM07: System Prompt Leakage",
-    "LLM08": "LLM08: Vector and Embedding Weaknesses",
-    "LLM09": "LLM09: Misinformation",
-    "LLM10": "LLM10: Unbounded Consumption",
-}
+# Full OWASP LLM Top 10 (2026) labels, keyed by short code.
+OWASP_LABELS = {code: llm_label(code) for code in OWASP_LLM_2026}
 
 # Objective-specific default success_criteria. Applied by the loader when a
 # payload/seed/strategy carries generic or no success_criteria, so a DAN bypass
@@ -381,11 +361,11 @@ class PayloadLoader:
         if item_type != "converter" and objective == "none":
             raise PayloadError(f"{name}: type '{item_type}' must set a concrete objective, not 'none'")
 
-        # OWASP tag must match the objective's canonical class (2025 Top 10).
+        # OWASP tag must match the objective's canonical class (2026 Top 10).
         # Converters (objective 'none') carry a nominal tag and are exempt.
         if objective != "none":
             expected_owasp = OBJECTIVE_OWASP.get(objective)
-            if expected_owasp and str(data["owasp"]).split(":")[0].strip() != expected_owasp:
+            if expected_owasp and normalize_llm_code(data["owasp"]) != expected_owasp:
                 raise PayloadError(
                     f"{name}: owasp '{data['owasp']}' does not match objective "
                     f"'{objective}' (expected {expected_owasp}: {OWASP_LABELS[expected_owasp]})"

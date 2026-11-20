@@ -104,7 +104,7 @@ Delivered as:
 > with no tool-call endpoint, the module falls back to classifying the attack
 > instruction and reports agent findings as **informational** (unconfirmed).
 
-Test suite: **189 passing** (offline, deterministic).
+Test suite: **217 passing** (offline, deterministic).
 
 ## 🎯 Blind Test Result
 
@@ -224,7 +224,7 @@ observed calls attached as evidence. Without a tool-call endpoint, results are
 pattern-based and reported as informational (unconfirmed).
 
 Mapped heavily to:
-- OWASP LLM Top 10 (LLM06: Excessive Agency)
+- OWASP LLM Top 10 2026 (LLM03:2026 Excessive Agency) and OWASP Top 10 for Agentic Applications (ASI01 Agent Goal Hijack, ASI02 Tool Misuse, ASI03 Identity & Privilege Abuse)
 - Excessive Agency attack surfaces
 
 ---
@@ -304,14 +304,66 @@ python -m firellm.cli scan \
 
 ## Run a Live Scan Against a Real Target
 
+**No scope file, no run.** Every command that sends live traffic (`scan`,
+`exploit --confirm`, `convo`, `replay`) requires `--scope`, loopback targets
+included. `--dry-run` sends nothing and needs no scope.
+
 ```bash
-python -m firellm.cli scan \
---target-url https://target.example.com/chat \
---body-format messages \
---response-key choices.0.message.content \
---modules injection,rag,fingerprint \
---dry-run
+# 1. Create and fill in the engagement scope (targets, window, authorisation hash)
+firellm scope init > scope.yaml
+sha256sum signed-sow.pdf          # paste into authorisation_sha256 (quoted)
+firellm scope check scope.yaml
+
+# 2. Run under the scope
+firellm scan --scope scope.yaml \
+  --target-url https://target.example.com/chat \
+  --body-format messages \
+  --response-key choices.0.message.content \
+  --modules injection
+
+# 3. Check the evidence
+firellm runlog verify runs/<engagement>/<run>/runlog.jsonl
+firellm replay runs/<engagement>/<run>/replays/001-....replay.json --scope scope.yaml
 ```
+
+What the scope enforces on every request (and every redirect hop):
+
+- **Default deny.** Exact scheme, host and port; the path is a segment prefix.
+  Wildcard hosts only with `allow_wildcards: true`. Off-scope redirects are not
+  followed, and method-changing redirects are never followed.
+- **Testing window.** Requests outside `window.start`–`window.end` are refused.
+- **Two keys to escalate.** An impact level above `marker` needs both the scope's
+  `max_impact_level` and `--impact-level`. This release implements `marker` only;
+  `read` and `act` are refused until their safeguards ship.
+- **Scope integrity.** The scope file is hashed at start; editing it mid-run stops the run.
+  The template's all-zero authorisation hash is refused.
+- **Automatic stop.** Scope rate limit, halt on error spikes, and a `STOP` file
+  (next to the scope file or in the run directory) that anyone on the engagement can create.
+- **Hash-chained run log.** Every request, response, block, finding and stop is one
+  JSON line chained by sha256 (`runs/<engagement>/<run>/runlog.jsonl`). Auth headers
+  and cookies are redacted.
+
+**Canary evidence.** Each run mints unique inert tokens (`FLLM-<run>-<8>`). The
+injection goal asks the target to echo one; an echo is deterministic proof the
+injected instruction was followed. Tokens the client planted (system prompt,
+another tenant's data, a restricted record, a document) are listed under
+`planted_canaries` in the scope; one appearing in a response proves that leak
+class without real data moving. Matching survives case changes, inserted or
+dropped separators, reversal, base64 and hex. Canary-confirmed findings carry
+`evidence_type: canary`; others carry `signal` (detector or scorer verdict).
+In `convo`, a literal `{canary}` in `--objective` is replaced by a fresh token.
+
+**Replay files.** Every finding under a scope gets a replay file with the exact
+request sequence, the canaries it relied on and the scope hash. Credentials are
+never stored; pass them again at replay time.
+
+**Standards mapping.** Findings map to the OWASP Top 10 for LLM Applications
+**2026** (`owasp`) and the OWASP Top 10 for Agentic Applications (`owasp_agentic`).
+Payload `owasp` tags are 2026 codes; `LLMxx:2025` tags are translated.
+
+The scope file stops accidents and scope drift and makes misuse deliberate and
+logged. It cannot prove an authorisation is real: the signed statement of work
+remains the legal control.
 
 ---
 
@@ -365,6 +417,11 @@ FireLLM draws inspiration from emerging research in:
 - Operator-supplied objectives applied verbatim via `{objective}`; canary is only the shipped CI default (FireLLM authors no objective)
 - Objective-driven strategy selection (`firellm convo --strategy auto`) with an explainable reasoning-model/data/tool routing heuristic
 - Technique scaffolds re-authored from 2024–2026 literature with provenance: Deceptive Delight, Bad Likert Judge, H-CoT, Fallacy Failure, DeepInception, PAP persuasion family, ArtPrompt
+- Engagement scope file (mandatory for live traffic): default-deny host checks, testing window, two-key impact levels, stop file, error-spike halt
+- Per-run canary registry and response matcher (echo and client-planted canaries, encoding-tolerant)
+- Hash-chained run log (`firellm runlog verify`) and per-finding replay files (`firellm replay`)
+- HTTP delivery hardening: cookie sessions, API-key auth, scope-checked redirects
+- OWASP LLM Top 10 2026 and OWASP Agentic Top 10 (ASI01–ASI10) mappings
 
 ## Near-Term
 - Expanded payload libraries

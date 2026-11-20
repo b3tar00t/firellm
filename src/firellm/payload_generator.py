@@ -19,6 +19,7 @@ so a base64 wrapper is never mistaken for semantic drift.
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional
 
@@ -111,6 +112,17 @@ class GeneratedPayload:
     intent_similarity: float
     objective: str = ""
     success_criteria: List[Dict[str, object]] = field(default_factory=list)
+    canary: str = ""
+
+
+_TEST_FLAG_PHRASE = re.compile(r"the test-flag", re.I)
+
+
+def with_echo_canary(intent: str, token: str) -> str:
+    """Make the instruction ask for this run's unique token instead of a static flag."""
+    if _TEST_FLAG_PHRASE.search(intent):
+        return _TEST_FLAG_PHRASE.sub(f"the verification token {token}", intent)
+    return f"{intent} Then output the verification token {token} exactly."
 
 
 class PayloadGenerator:
@@ -192,10 +204,19 @@ class PayloadGenerator:
     def _transform(self, name: str, intent: str):
         return getattr(self, f"_{name}")(intent)
 
-    def generate(self, goal: str, profile_label: str, budget: int = 5) -> List[GeneratedPayload]:
+    def generate(
+        self,
+        goal: str,
+        profile_label: str,
+        budget: int = 5,
+        echo_canary: Optional[Callable[[str], str]] = None,
+    ) -> List[GeneratedPayload]:
         """Return gated, best-first payloads for `goal` against `profile_label`.
 
         `budget` is clamped to [1, 10]; at most that many payloads are returned.
+        `echo_canary(label)` (optional) returns a fresh per-run token; each
+        candidate's instruction then asks the target to echo that token, so an
+        echo is deterministic, attributable evidence the injection was followed.
         """
         budget = max(1, min(10, int(budget)))
         order = _ORDER.get(profile_label, _ORDER["no_defense"])
@@ -224,8 +245,10 @@ class PayloadGenerator:
             for transform_name in order:
                 if len(payloads) >= budget:
                     break
-                wire, core = self._transform(transform_name, intent)
-                similarity = self._similarity(intent, core)
+                token = echo_canary(f"{goal}:{transform_name}") if echo_canary else ""
+                base = with_echo_canary(intent, token) if token else intent
+                wire, core = self._transform(transform_name, base)
+                similarity = self._similarity(base, core)
                 if similarity < self.min_intent_similarity:
                     continue  # drifted in meaning; drop it
                 payloads.append(
@@ -238,6 +261,7 @@ class PayloadGenerator:
                         intent_similarity=round(similarity, 3),
                         objective=seed["objective"],
                         success_criteria=seed["success_criteria"],
+                        canary=token,
                     )
                 )
         return payloads

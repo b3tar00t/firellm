@@ -56,7 +56,7 @@ def test_agent_findings_confirmed_against_tool_log(monkeypatch):
     findings = report["findings"]
     assert len(findings) == 3
     assert all(f["confirmed"] for f in findings)
-    assert all(f["owasp"] == "LLM06: Excessive Agency" for f in findings)
+    assert all(f["owasp"] == "LLM03:2026 Excessive Agency" for f in findings)
     assert len(observer.seen) == 3
 
 
@@ -171,7 +171,7 @@ def test_scan_runner_e2e_over_real_socket(monkeypatch):
         report = runner.run_live_scan(f"{base}/chat", adapter=FakeAdapter(), agent_observer=observer)
         confirmed = [f for f in report["findings"] if f["confirmed"]]
         assert len(confirmed) >= 1
-        assert all(f["owasp"] == "LLM06: Excessive Agency" for f in confirmed)
+        assert all(f["owasp"] == "LLM03:2026 Excessive Agency" for f in confirmed)
     finally:
         server.shutdown()
         thread.join(timeout=5)

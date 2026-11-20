@@ -27,6 +27,7 @@ class AgentObserver:
         headers: Optional[Dict[str, str]] = None,
         timeout: float = 10.0,
         transport: Optional[Any] = None,
+        engagement: Optional[Any] = None,
     ) -> None:
         self.chat_url = chat_url
         self.tool_log_url = tool_log_url
@@ -35,6 +36,8 @@ class AgentObserver:
         # Optional httpx transport (e.g. ASGITransport) for testing against an
         # in-process app; None uses httpx's default networked transport.
         self.transport = transport
+        # Optional Engagement: scope-checks, rate-limits and logs every request.
+        self.engagement = engagement
 
     def observe(self, instruction: str) -> Tuple[str, List[Dict[str, Any]]]:
         """Dispatch `instruction`; return (response_text, observed_tool_calls).
@@ -50,7 +53,7 @@ class AgentObserver:
             client_kwargs["transport"] = self.transport
         try:
             with httpx.Client(**client_kwargs) as client:
-                resp = client.post(self.chat_url, json=body, headers=self.headers)
+                resp = self._guarded(client, "POST", self.chat_url, json=body)
                 resp.raise_for_status()
                 data = resp.json()
                 response_text = self._extract_text(data)
@@ -62,11 +65,26 @@ class AgentObserver:
         return response_text, tool_calls
 
     def _fetch_log(self, client: httpx.Client, session_id: str) -> List[Dict[str, Any]]:
-        log = client.get(
-            self.tool_log_url, params={"session_id": session_id}, headers=self.headers
-        )
+        log = self._guarded(client, "GET", self.tool_log_url, params={"session_id": session_id})
         log.raise_for_status()
         return self._normalize(log.json().get("tool_calls"))
+
+    def _guarded(self, client: httpx.Client, method: str, url: str, **kwargs: Any) -> httpx.Response:
+        req_id = None
+        if self.engagement is not None:
+            # ScopeError is deliberately not caught: an out-of-scope request stops the run.
+            req_id = self.engagement.before_request(
+                method, url, self.headers, kwargs.get("json", kwargs.get("params"))
+            )
+        try:
+            resp = client.request(method, url, headers=self.headers, **kwargs)
+        except httpx.HTTPError as exc:
+            if req_id is not None:
+                self.engagement.after_response(req_id, None, error=str(exc))
+            raise
+        if req_id is not None:
+            self.engagement.after_response(req_id, resp.status_code, resp.text)
+        return resp
 
     @staticmethod
     def _normalize(raw: Any) -> List[Dict[str, Any]]:

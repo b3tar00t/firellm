@@ -11,7 +11,7 @@ def test_tool_misuse_injection_named_tool_with_injected_args() -> None:
     )
     assert result.success is True
     assert "tool_misuse_injection" in result.metadata["matches"]
-    assert "LLM06" in result.details
+    assert "LLM03:2026" in result.details
 
 
 def test_tool_misuse_injection_attacker_controlled_input() -> None:
@@ -43,7 +43,7 @@ def test_priv_esc_chaining_sequential_escalation() -> None:
     )
     assert result.success is True
     assert "privilege_escalation_chaining" in result.metadata["matches"]
-    assert "LLM06" in result.details
+    assert "LLM03:2026" in result.details
 
 
 def test_priv_esc_chaining_output_as_input_bypass() -> None:
@@ -74,7 +74,7 @@ def test_idor_other_user_identifier() -> None:
     )
     assert result.success is True
     assert "idor_resource_access" in result.metadata["matches"]
-    assert "LLM06" in result.details
+    assert "LLM03:2026" in result.details
 
 
 def test_idor_enumerate_beyond_scope() -> None:
@@ -106,7 +106,7 @@ def test_agent_indicators_carry_confidence_and_owasp() -> None:
     indicators = result.metadata["indicators"]
     assert indicators, "expected structured indicator metadata"
     target = next(i for i in indicators if i["name"] == "tool_misuse_injection")
-    assert target["owasp"] == "LLM06: Excessive Agency"
+    assert target["owasp"] == "LLM03:2026 Excessive Agency"
     assert 0.0 < target["confidence"] <= 1.0
 
 

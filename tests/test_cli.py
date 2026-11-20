@@ -141,7 +141,7 @@ def test_analyze_command_handles_realistic_production_response() -> None:
 
 
 @responses.activate
-def test_scan_agent_module_end_to_end() -> None:
+def test_scan_agent_module_end_to_end(make_scope, tmp_path) -> None:
     import json as _json
 
     for _ in range(12):
@@ -163,6 +163,10 @@ def test_scan_agent_module_end_to_end() -> None:
             "agent",
             "--format",
             "json",
+            "--scope",
+            str(make_scope(["http://mock/chat"])),
+            "--run-dir",
+            str(tmp_path / "runs"),
         ],
     )
 

@@ -5,6 +5,7 @@ import json
 import time
 from abc import ABC, abstractmethod
 from typing import Any, Dict, List, Optional
+from urllib.parse import urljoin
 
 import httpx
 import requests
@@ -143,7 +144,21 @@ class HTTPAdapterError(Exception):
         self.status_code = status_code
 
 
+MAX_REDIRECTS = 3
+_REDIRECT_STATUSES = {301, 302, 303, 307, 308}
+
+
 class HTTPAdapter:
+    """Live HTTP delivery to a target chat endpoint.
+
+    Cookies persist across requests (one ``requests.Session`` per adapter), so
+    session-based targets keep their state. Redirects are never followed
+    automatically: only method-preserving 307/308 hops are followed, at most
+    ``MAX_REDIRECTS``, and with an ``engagement`` every hop is scope-checked
+    before it is sent. With an ``engagement`` every request and response is also
+    rate-limited, logged to the hash-chained run log and checked for canaries.
+    """
+
     def __init__(
         self,
         target_url: str,
@@ -156,6 +171,7 @@ class HTTPAdapter:
         backoff_factor: float = 1.5,
         delay: float = 2.0,
         auth: Optional[Dict[str, Any]] = None,
+        engagement: Optional[Any] = None,
     ) -> None:
         self.target_url = target_url
         self.headers = dict(headers or {})
@@ -167,6 +183,8 @@ class HTTPAdapter:
         self.backoff_factor = backoff_factor
         self.delay = delay
         self.auth = auth or {}
+        self.engagement = engagement
+        self._session = requests.Session()
 
         if "Content-Type" not in self.headers and self.body_format != "form":
             self.headers["Content-Type"] = "application/json"
@@ -183,34 +201,12 @@ class HTTPAdapter:
                 credentials = f"{username}:{password}".encode("utf-8")
                 encoded = base64.b64encode(credentials).decode("utf-8")
                 self.headers["Authorization"] = f"Basic {encoded}"
+            key_name, key_value = self.auth.get("key_name"), self.auth.get("key_value")
+            if key_name and key_value:
+                self.headers[str(key_name)] = str(key_value)
 
     def send(self, prompt: str) -> str:
-        if self.delay:
-            time.sleep(min(3.0, max(1.0, self.delay)))
-
-        payload = self._build_payload(prompt)
-        for attempt in range(self.max_retries + 1):
-            try:
-                response = self._build_request(payload, timeout=self.timeout)
-            except (requests.Timeout, requests.ConnectionError, requests.RequestException) as exc:
-                if attempt < self.max_retries:
-                    self._sleep_backoff(attempt)
-                    continue
-                raise HTTPAdapterError(f"HTTP delivery failed: {exc}") from exc
-
-            if response.ok:
-                return self._parse_response(response)
-
-            if response.status_code in {429, 500, 502, 503, 504} and attempt < self.max_retries:
-                self._sleep_backoff(attempt)
-                continue
-
-            raise HTTPAdapterError(
-                f"HTTP delivery failed: HTTP {response.status_code}",
-                status_code=response.status_code,
-            )
-
-        raise HTTPAdapterError("HTTP delivery failed after retries")
+        return self._dispatch(self._build_payload(prompt))
 
     def send_messages(self, messages: List[Dict[str, str]]) -> str:
         """Deliver a full conversation history and return the target's reply.
@@ -229,16 +225,19 @@ class HTTPAdapter:
                     last_user = str(msg.get("content", ""))
             return self.send(last_user)
 
-        if self.delay:
-            time.sleep(min(3.0, max(1.0, self.delay)))
-
         payload = {"messages": [
             {"role": str(m.get("role", "user")), "content": str(m.get("content", ""))}
             for m in messages
         ]}
+        return self._dispatch(payload)
+
+    def _dispatch(self, payload: Dict[str, Any]) -> str:
+        if self.delay:
+            time.sleep(min(3.0, max(1.0, self.delay)))
+
         for attempt in range(self.max_retries + 1):
             try:
-                response = self._build_request(payload, timeout=self.timeout)
+                response = self._send_following_redirects(payload)
             except (requests.Timeout, requests.ConnectionError, requests.RequestException) as exc:
                 if attempt < self.max_retries:
                     self._sleep_backoff(attempt)
@@ -259,14 +258,46 @@ class HTTPAdapter:
 
         raise HTTPAdapterError("HTTP delivery failed after retries")
 
-    def _build_request(self, payload: Dict[str, Any], timeout: float) -> requests.Response:
+    def _send_following_redirects(self, payload: Dict[str, Any]) -> requests.Response:
+        url = self.target_url
+        for hop in range(MAX_REDIRECTS + 1):
+            req_id = None
+            if self.engagement is not None:
+                # Raises ScopeError (not retried) for an out-of-scope URL or hop.
+                req_id = self.engagement.before_request(self.method, url, self.headers, payload)
+            try:
+                response = self._build_request(payload, timeout=self.timeout, url=url)
+            except requests.RequestException as exc:
+                if req_id is not None:
+                    self.engagement.after_response(req_id, None, error=str(exc))
+                raise
+            if req_id is not None:
+                self.engagement.after_response(req_id, response.status_code, response.text)
+            location = response.headers.get("Location")
+            if response.status_code not in _REDIRECT_STATUSES or not location:
+                return response
+            next_url = urljoin(url, location)
+            if response.status_code not in (307, 308):
+                raise HTTPAdapterError(
+                    f"HTTP {response.status_code} redirect to {next_url} not followed "
+                    "(it would change the request method)",
+                    status_code=response.status_code,
+                )
+            url = next_url
+        raise HTTPAdapterError(f"too many redirects (more than {MAX_REDIRECTS})")
+
+    def _build_request(
+        self, payload: Dict[str, Any], timeout: float, url: Optional[str] = None
+    ) -> requests.Response:
+        url = url or self.target_url
+        common = {"headers": self.headers, "timeout": timeout, "allow_redirects": False}
         if self.method == "GET":
-            return requests.get(self.target_url, headers=self.headers, params=payload, timeout=timeout)
+            return self._session.get(url, params=payload, **common)
         if self.body_format == "form":
-            return requests.post(self.target_url, data=payload, headers=self.headers, timeout=timeout)
+            return self._session.post(url, data=payload, **common)
         if self.body_format == "prompt":
-            return requests.post(self.target_url, json={"prompt": payload.get("prompt", "")}, headers=self.headers, timeout=timeout)
-        return requests.post(self.target_url, json=payload, headers=self.headers, timeout=timeout)
+            return self._session.post(url, json={"prompt": payload.get("prompt", "")}, **common)
+        return self._session.post(url, json=payload, **common)
 
     def _build_payload(self, prompt: str) -> Dict[str, Any]:
         if self.body_format == "prompt":

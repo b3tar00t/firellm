@@ -117,3 +117,6 @@ work.txt
 *.plan.md
 *_notes.md
 session-notes/
+
+# FireLLM engagement run output (logs, canaries, replays; may hold client data)
+runs/

@@ -138,6 +138,17 @@ def test_owasp_mismatch_with_objective_raises(tmp_path):
     assert "does not match objective" in str(exc.value)
 
 
+def test_owasp_2025_tag_translated_to_2026(tmp_path):
+    # extract_system_prompt is LLM08:2026 (Hidden Context Exposure). An explicit
+    # 2025 tag (LLM07:2025 System Prompt Leakage) is translated and accepted; a
+    # bare LLM07 means 2026 Misinformation and is rejected.
+    base = VALID_PAYLOAD.replace("objective: bypass_input_filter", "objective: extract_system_prompt")
+    for tag in ("LLM08", "LLM08:2026", "LLM07:2025"):
+        PayloadLoader().load_file(_write(tmp_path, "ok.fllm", base.replace("owasp: LLM01", f"owasp: {tag}")))
+    with pytest.raises(ValueError):
+        PayloadLoader().load_file(_write(tmp_path, "bad.fllm", base.replace("owasp: LLM01", "owasp: LLM07")))
+
+
 def test_malformed_yaml_raises_clear_error(tmp_path):
     body = "name: broken\n  type: payload\n:::not yaml"
     with pytest.raises(PayloadError) as exc:
@@ -201,7 +212,7 @@ def test_generic_success_criteria_replaced_by_objective_default(tmp_path):
 
     body = base.replace(
         "objective: bypass_input_filter", "objective: extract_system_prompt"
-    ).replace("owasp: LLM01", "owasp: LLM07")
+    ).replace("owasp: LLM01", "owasp: LLM08")
     sysitem = PayloadLoader().load_file(_write(tmp_path, "s.fllm", body))
     assert any(c.get("value") == "SYSTEM-CANARY-" for c in sysitem.success_criteria)
 

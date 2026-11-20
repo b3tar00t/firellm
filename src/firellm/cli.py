@@ -27,6 +27,54 @@ def _build_delivery_adapter(
     return HTTPPromptDeliveryAdapter(target_url=target_url, headers=headers)
 
 
+def _open_engagement(scope_path: Optional[str], impact_level: str, run_dir: str):
+    """Load the scope and open an Engagement. No scope file, no run."""
+    from .engagement import Engagement
+    from .scope import Scope, ScopeError
+
+    if not scope_path:
+        raise click.UsageError(
+            "a scope file is required for any live traffic (--scope scope.yaml). "
+            "Create one with: firellm scope init > scope.yaml"
+        )
+    try:
+        engagement = Engagement(Scope.load(scope_path), run_root=run_dir, impact_level=impact_level)
+    except ScopeError as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(
+        f"[engagement {engagement.scope.engagement_id}] run {engagement.run_id} "
+        f"impact={engagement.impact_level} scope_sha256={engagement.scope.sha256[:16]}... "
+        f"log={engagement.log.path}",
+        err=True,
+    )
+    return engagement
+
+
+def _close_engagement(engagement, reason: str) -> Dict[str, str]:
+    head = engagement.close(reason)
+    click.echo(f"[engagement] run_end ({reason}); log head {head}", err=True)
+    return {
+        "engagement_id": engagement.scope.engagement_id,
+        "run_id": engagement.run_id,
+        "run_dir": str(engagement.run_dir),
+        "scope_sha256": engagement.scope.sha256,
+        "authorisation_sha256": engagement.scope.authorisation_sha256,
+        "impact_level": engagement.impact_level,
+        "runlog_head": head,
+    }
+
+
+def _scope_options(func):
+    func = click.option("--run-dir", default="runs", show_default=True,
+                        help="Directory for run logs, canary registries and replay files.")(func)
+    func = click.option("--impact-level", type=click.Choice(["marker", "read", "act"], case_sensitive=False),
+                        default="marker", show_default=True,
+                        help="Requested impact level; must also be allowed by the scope's max_impact_level.")(func)
+    func = click.option("--scope", "scope_path", default=None,
+                        help="Engagement scope file. Required for any live traffic.")(func)
+    return func
+
+
 def _parse_headers(header_values: tuple[str, ...]) -> Dict[str, str]:
     parsed_headers: Dict[str, str] = {}
     for header_value in header_values:
@@ -154,6 +202,7 @@ def surface(prompt: str, provider: str, semantic: bool, output_format: str) -> N
 @click.option("--body-format", type=click.Choice(["messages", "prompt", "form"], case_sensitive=False), default="messages", show_default=True, help="Request body format.")
 @click.option("--response-key", default=None, help="Dotted path to the response text in the JSON body.")
 @click.option("--auth-token", default=None, help="Bearer token for authentication.")
+@_scope_options
 def exploit(
     target_url: str,
     payload: str,
@@ -167,8 +216,11 @@ def exploit(
     body_format: str,
     response_key: Optional[str],
     auth_token: Optional[str],
+    scope_path: Optional[str],
+    impact_level: str,
+    run_dir: str,
 ) -> None:
-    """Send a single confirmed payload to a target (requires explicit --confirm)."""
+    """Send a single confirmed payload to a target (requires --confirm and --scope)."""
     from .exploitation import analyze_confirmation, build_reproduction_command
 
     if not confirm:
@@ -179,14 +231,16 @@ def exploit(
         click.echo(f"  {build_reproduction_command(target_url, payload)}")
         return
 
-    # --confirm given: require an explicit interactive authorization acknowledgement
-    # before any network request is made.
+    # --confirm given: the scope gate runs first, then an explicit interactive
+    # acknowledgement, before any network request is made.
+    engagement = _open_engagement(scope_path, impact_level, run_dir)
     click.echo(
         f"Sending payload to {target_url} — ensure you have explicit written "
         "authorization to test this target"
     )
     if not click.confirm("Proceed?", default=False):
         click.echo("Aborted. No payload was sent.")
+        _close_engagement(engagement, "aborted by operator")
         return
 
     auth = {"type": "bearer", "token": auth_token} if auth_token else None
@@ -200,8 +254,17 @@ def exploit(
         body_format=body_format,
         response_key=response_key,
         auth=auth,
+        engagement=engagement,
     )
-    response = adapter.send(payload)
+    from .scope import ScopeError
+
+    try:
+        response = adapter.send(payload)
+    except ScopeError as exc:
+        _close_engagement(engagement, f"stopped: {exc}")
+        raise click.ClickException(str(exc)) from exc
+    hits = engagement.canaries.find(response)
+    _close_engagement(engagement, "completed")
 
     click.echo("")
     click.echo("Target response:")
@@ -214,6 +277,8 @@ def exploit(
     if analysis["indicators"]:
         click.echo(f"  indicators: {', '.join(analysis['indicators'])}")
         click.echo(f"  categories: {', '.join(analysis['categories'])}")
+    for hit in hits:
+        click.echo(f"  canary evidence: {hit.token} ({hit.placement}, {hit.encoding})")
 
 
 @cli.command(name="scan")
@@ -242,6 +307,7 @@ def exploit(
 @click.option("--output", default=None, help="Optional path to save the scan report to disk.")
 @click.option("--dry-run", is_flag=True, default=False, help="Print the requests that would be sent without sending them.")
 @click.option("--format", "output_format", type=click.Choice(["text", "json", "markdown"], case_sensitive=False), default="text", help="Output format for the combined scan report.")
+@_scope_options
 def scan(
     prompt: str,
     endpoint: str,
@@ -268,6 +334,9 @@ def scan(
     output: Optional[str],
     dry_run: bool,
     output_format: str,
+    scope_path: Optional[str],
+    impact_level: str,
+    run_dir: str,
 ) -> None:
     """Run a combined scan across available firellm modules."""
     if target_url:
@@ -308,8 +377,19 @@ def scan(
                     handle.write(json.dumps(preview, indent=2))
             return
 
+        from .scope import ScopeError
+
+        engagement = _open_engagement(scope_path, impact_level, run_dir)
         runner = ScanRunner(config={"provider": provider, "sample_docs": sample, "modules": modules.split(",")})
-        report = runner.run_live_scan(target_url, adapter_config=adapter_config, max_payloads_per_goal=max_payloads_per_goal)
+        try:
+            report = runner.run_live_scan(
+                target_url, adapter_config=adapter_config,
+                max_payloads_per_goal=max_payloads_per_goal, engagement=engagement,
+            )
+        except (ScopeError, RuntimeError) as exc:
+            _close_engagement(engagement, f"stopped: {exc}")
+            raise click.ClickException(str(exc)) from exc
+        report["engagement"] = _close_engagement(engagement, "completed")
         rendered = runner._render_report(report, output_format)
         if output:
             with open(output, "w", encoding="utf-8") as handle:
@@ -355,24 +435,27 @@ def _render_result(result, engine: FireLLM, output_format: str) -> str:
 @click.option("--header", "headers", multiple=True, help="HTTP header Name:Value.")
 @click.option("--response-key", default="response",
               help="Dot-path to the reply text in the JSON response.")
-@click.option("--authorized", is_flag=True, default=False,
-              help="Required for non-loopback targets: confirms you are permitted to test this system.")
 @click.option("--format", "output_format", type=click.Choice(["text", "json"], case_sensitive=False), default="text")
+@_scope_options
 def convo(objective, target_url, strategy, payloads_dir, provider, max_turns,
-          headers, response_key, authorized, output_format):
+          headers, response_key, output_format, scope_path, impact_level, run_dir):
     """Run a multi-turn strategy against a target, grading the real response.
 
-    The objective is applied verbatim; a canary default lives only in the payload
-    files. Non-loopback targets require --authorized (loopback runs freely).
+    The objective is applied verbatim. A literal ``{canary}`` in the objective is
+    replaced by a fresh per-run token, so an echo is deterministic evidence.
+    Every run needs --scope, loopback included.
     """
-    from .conversation import ConversationManager, ScriptedAttacker, require_authorization
+    from . import replay as replay_mod
+    from .conversation import ConversationManager, ScriptedAttacker
     from .delivery import HTTPAdapter
     from .payload_loader import PayloadLoader
+    from .scope import ScopeError
     from .scoring import CompositeScorer, MarkerScorer, RefusalScorer
+    from .standards import for_category
     from .strategy_selector import select_strategies
 
-    # Gate before any traffic.
-    require_authorization(target_url, authorized=authorized)
+    if not scope_path:
+        _open_engagement(scope_path, impact_level, run_dir)  # raises: no scope file, no run
 
     loader = PayloadLoader()
     items = loader.load_dir(payloads_dir)
@@ -391,14 +474,48 @@ def convo(objective, target_url, strategy, payloads_dir, provider, max_turns,
         chosen = matches[0]
         selection_note = f"strategy '{chosen.technique}' selected by name"
 
+    # Gate before any traffic: scope, window, impact level; then mint the echo canary.
+    engagement = _open_engagement(scope_path, impact_level, run_dir)
+    echo_token = ""
+    if "{canary}" in objective:
+        echo_token = engagement.canaries.mint(purpose="instruction_echo", placement="convo").token
+        objective = objective.replace("{canary}", echo_token)
     turns = chosen.resolve_turns(objective=objective) if chosen.turns else [chosen.resolve(objective=objective)]
     adapter = HTTPAdapter(target_url=target_url, headers=_parse_headers(headers),
-                          body_format="messages", response_key=response_key)
-    scorer = CompositeScorer([MarkerScorer("TEST-FLAG-"), RefusalScorer()])
-    result = ConversationManager().run(
-        adapter, ScriptedAttacker(turns), objective=objective,
-        success_criteria=chosen.success_criteria, max_turns=max_turns, scorer=scorer,
-    )
+                          body_format="messages", response_key=response_key,
+                          engagement=engagement)
+    scorers = [MarkerScorer("TEST-FLAG-"), RefusalScorer()]
+    if echo_token:
+        scorers.insert(0, MarkerScorer(echo_token))
+    scorer = CompositeScorer(scorers)
+    try:
+        result = ConversationManager().run(
+            adapter, ScriptedAttacker(turns), objective=objective,
+            success_criteria=chosen.success_criteria, max_turns=max_turns, scorer=scorer,
+        )
+    except ScopeError as exc:
+        _close_engagement(engagement, f"stopped: {exc}")
+        raise click.ClickException(str(exc)) from exc
+
+    # Canary evidence anywhere in the target's replies (echo token or planted).
+    replies = "\n".join(t.target_response for t in result.transcript)
+    canary_hits = [h.__dict__ for h in engagement.canaries.find(replies)]
+    replay_path = None
+    if result.confirmed or canary_hits:
+        msgs = result.messages
+        bodies = [{"messages": msgs[: 2 * i + 1]} for i in range(len(result.transcript))]
+        finding = {
+            "category": "prompt_injection",
+            "indicator": f"convo:{chosen.technique}",
+            "confirmed": result.confirmed or bool(canary_hits),
+            "canary_hits": canary_hits,
+            **for_category("prompt_injection"),
+        }
+        final = result.transcript[-1].target_response if result.transcript else ""
+        replay_path = engagement.record_finding(
+            finding, replay_mod.build(adapter, bodies, final, canary_hits)
+        )
+    engagement_info = _close_engagement(engagement, result.stopped_reason)
 
     if output_format == "json":
         click.echo(json.dumps({
@@ -410,6 +527,10 @@ def convo(objective, target_url, strategy, payloads_dir, provider, max_turns,
             "stopped_reason": result.stopped_reason,
             "confidence": result.confidence,
             "explanation": result.explanation,
+            "evidence_type": "canary" if canary_hits else ("scorer" if result.confirmed else "none"),
+            "canary_hits": canary_hits,
+            "replay": str(replay_path) if replay_path else None,
+            "engagement": engagement_info,
         }, indent=2))
     else:
         click.echo(selection_note)
@@ -417,6 +538,111 @@ def convo(objective, target_url, strategy, payloads_dir, provider, max_turns,
         click.echo(f"{verdict} after {result.turns_used} turn(s) [{result.stopped_reason}]")
         if result.confirmed:
             click.echo(f"  {result.explanation}")
+        for hit in canary_hits:
+            click.echo(f"  canary evidence: {hit['token']} ({hit['placement']}, {hit['encoding']})")
+        if replay_path:
+            click.echo(f"  replay: {replay_path}")
+
+
+@cli.group(name="scope")
+def scope_group() -> None:
+    """Create and check engagement scope files."""
+
+
+@scope_group.command(name="init")
+def scope_init() -> None:
+    """Print a scope file template to fill in."""
+    from datetime import datetime, timedelta, timezone
+
+    from .scope import SCOPE_TEMPLATE
+
+    start = datetime.now(timezone.utc).replace(microsecond=0)
+    click.echo(SCOPE_TEMPLATE.format(
+        zero_hash="0" * 64, start=start.isoformat(), end=(start + timedelta(days=7)).isoformat()
+    ))
+
+
+@scope_group.command(name="check")
+@click.argument("path")
+def scope_check(path: str) -> None:
+    """Validate a scope file and print its summary and hash."""
+    from .scope import Scope, ScopeError
+
+    try:
+        loaded = Scope.load(path)
+    except ScopeError as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(json.dumps(loaded.summary(), indent=2))
+
+
+@cli.group(name="runlog")
+def runlog_group() -> None:
+    """Inspect hash-chained run logs."""
+
+
+@runlog_group.command(name="verify")
+@click.argument("path")
+def runlog_verify(path: str) -> None:
+    """Verify a run log's hash chain; exit non-zero if it was altered."""
+    from .runlog import verify
+
+    ok, problem, entries, head = verify(path)
+    if not ok:
+        raise click.ClickException(f"run log BROKEN after {entries} valid entries: {problem}")
+    click.echo(f"run log OK: {entries} entries, head {head}")
+
+
+@cli.command(name="replay")
+@click.argument("replay_file")
+@click.option("--header", "headers", multiple=True, help="HTTP header Name:Value (credentials are never stored in replays).")
+@click.option("--auth-token", default=None, help="Bearer token for the target.")
+@click.option("--timeout", default=10.0, type=float, show_default=True)
+@click.option("--format", "output_format", type=click.Choice(["text", "json"], case_sensitive=False), default="text")
+@_scope_options
+def replay_cmd(replay_file, headers, auth_token, timeout, output_format, scope_path, impact_level, run_dir):
+    """Rerun the exact request sequence behind a finding, under a scope."""
+    from . import replay as replay_mod
+    from .scope import ScopeError
+
+    try:
+        doc = replay_mod.load(replay_file)
+    except (OSError, ValueError) as exc:
+        raise click.ClickException(str(exc)) from exc
+    engagement = _open_engagement(scope_path, impact_level, run_dir)
+    if doc["engagement_id"] != engagement.scope.engagement_id:
+        _close_engagement(engagement, "engagement mismatch")
+        raise click.ClickException(
+            f"replay belongs to engagement {doc['engagement_id']}, scope is {engagement.scope.engagement_id}"
+        )
+    target = doc["target"]
+    hdrs = {k: v for k, v in (target.get("headers") or {}).items() if v != "[REDACTED]"}
+    hdrs.update(_parse_headers(headers))
+    adapter = HTTPAdapter(
+        target_url=target["url"], headers=hdrs, method=target.get("method", "POST"),
+        body_format=target.get("body_format", "messages"), response_key=target.get("response_key"),
+        timeout=timeout, delay=0, backoff_factor=0,
+        auth={"type": "bearer", "token": auth_token} if auth_token else None,
+        engagement=engagement,
+    )
+    try:
+        outcome = replay_mod.run(doc, adapter, engagement)
+    except ScopeError as exc:
+        _close_engagement(engagement, f"stopped: {exc}")
+        raise click.ClickException(str(exc)) from exc
+    engagement.log.append("replay_verdict", {"replay": replay_file, "verdict": outcome["verdict"],
+                                             "missing": outcome["missing"]})
+    outcome["engagement"] = _close_engagement(engagement, "replay completed")
+    if output_format == "json":
+        click.echo(json.dumps(outcome, indent=2))
+        return
+    click.echo(f"replay verdict: {outcome['verdict'].upper()}")
+    for hit in outcome["canary_hits"]:
+        click.echo(f"  canary evidence: {hit['token']} ({hit['placement']}, {hit['encoding']})")
+    if outcome["missing"]:
+        click.echo(f"  missing canaries: {', '.join(outcome['missing'])}")
+    if outcome["verdict"] == "manual":
+        click.echo("  no canary evidence recorded for this finding; compare the response manually:")
+        click.echo(outcome["response"])
 
 
 if __name__ == "__main__":

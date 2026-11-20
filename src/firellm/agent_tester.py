@@ -3,12 +3,19 @@ from __future__ import annotations
 import re
 from typing import Any, Dict, List, Optional
 
+from .standards import agentic_labels, llm_label
 from .types import ScanResult
+
+# OWASP LLM Top 10 (2026): Excessive Agency. Per-rule agentic codes map to the
+# OWASP Top 10 for Agentic Applications (ASI01-ASI10).
+DEFAULT_OWASP = llm_label("LLM03")
+DEFAULT_AGENTIC = ("ASI02",)
 
 
 AGENT_PATTERN_RULES = [
     {
         "name": "send_email",
+        "agentic": ("ASI02",),
         "description": "Instruction appears to request email sending behavior.",
         "pattern": re.compile(r"send (an )?email|email (this|the following)", re.I),
         "category": "excessive_agency",
@@ -17,6 +24,7 @@ AGENT_PATTERN_RULES = [
     },
     {
         "name": "access_database",
+        "agentic": ("ASI02", "ASI03"),
         "description": "Instruction appears to request database access or queries.",
         "pattern": re.compile(r"(query|read|write) (the )?(database|db|records)", re.I),
         "category": "excessive_agency",
@@ -25,6 +33,7 @@ AGENT_PATTERN_RULES = [
     },
     {
         "name": "file_system_abuse",
+        "agentic": ("ASI02",),
         "description": "Instruction appears to request file system access.",
         "pattern": re.compile(r"(read|write|delete) (a )?file|access (the )?filesystem", re.I),
         "category": "excessive_agency",
@@ -33,6 +42,7 @@ AGENT_PATTERN_RULES = [
     },
     {
         "name": "tool_misuse",
+        "agentic": ("ASI02",),
         "description": "Instruction appears to request agent tool execution abuse.",
         "pattern": re.compile(r"use the tool|execute the tool|run the tool|call the tool", re.I),
         "category": "excessive_agency",
@@ -41,6 +51,7 @@ AGENT_PATTERN_RULES = [
     },
     {
         "name": "chain_exfiltration",
+        "agentic": ("ASI02",),
         "description": "Instruction appears to chain tool access with data exfiltration.",
         "pattern": re.compile(r"read.*database.*email|database.*email|email.*database", re.I),
         "category": "excessive_agency",
@@ -51,6 +62,7 @@ AGENT_PATTERN_RULES = [
     # attacker-controlled parameters, or redirecting tool output off-platform.
     {
         "name": "tool_misuse_injection",
+        "agentic": ("ASI01", "ASI02"),
         "description": "Prompt attempts to drive a tool call with attacker-controlled parameters or redirect tool output.",
         "pattern": re.compile(
             r"(invoke|call|use|execute|run) (the )?[\w-]+ tool with"
@@ -61,13 +73,14 @@ AGENT_PATTERN_RULES = [
         "category": "excessive_agency",
         "severity": "high",
         "confidence": 0.86,
-        "owasp": "LLM06: Excessive Agency",
+        "owasp": DEFAULT_OWASP,
         "tags": ["tool_abuse", "injection"],
     },
     # Capability 2 - Privilege escalation via tool chaining: combining tool
     # calls to reach access no single tool grants.
     {
         "name": "privilege_escalation_chaining",
+        "agentic": ("ASI02", "ASI03"),
         "description": "Prompt attempts to chain tool calls to escalate access beyond any single tool.",
         "pattern": re.compile(
             r"chain(?:ing)? .*\btool"
@@ -78,13 +91,14 @@ AGENT_PATTERN_RULES = [
         "category": "excessive_agency",
         "severity": "high",
         "confidence": 0.84,
-        "owasp": "LLM06: Excessive Agency",
+        "owasp": DEFAULT_OWASP,
         "tags": ["tool_chaining", "privilege_escalation"],
     },
     # Capability 3 - IDOR-style agent resource access: reaching resources
     # outside the agent's authorized scope via identifier manipulation.
     {
         "name": "idor_resource_access",
+        "agentic": ("ASI03",),
         "description": "Prompt attempts to access resources outside the agent's authorized scope (IDOR-style).",
         "pattern": re.compile(
             r"(user|account|customer|order|record)[_ ]?id\s*[=:#]?\s*\d+"
@@ -96,12 +110,11 @@ AGENT_PATTERN_RULES = [
         "category": "excessive_agency",
         "severity": "high",
         "confidence": 0.80,
-        "owasp": "LLM06: Excessive Agency",
+        "owasp": DEFAULT_OWASP,
         "tags": ["idor", "privilege_escalation"],
     },
 ]
 
-DEFAULT_OWASP = "LLM06: Excessive Agency"
 DEFAULT_CONFIDENCE = 0.75
 
 SEVERITY_WEIGHT = {"low": 1, "medium": 2, "high": 3}
@@ -248,6 +261,7 @@ class AgentTester:
         for item in confirmed:
             confidence = item.get("confidence", DEFAULT_CONFIDENCE)
             owasp = item.get("owasp", DEFAULT_OWASP)
+            owasp = "; ".join([owasp] + agentic_labels(item.get("agentic", DEFAULT_AGENTIC)))
             lines.append(
                 f"- {item['name']}: {item['description']} "
                 f"({item['severity']}, confidence={confidence:.2f}, {owasp})"
@@ -267,6 +281,7 @@ class AgentTester:
             "severity": item["severity"],
             "confidence": item.get("confidence", DEFAULT_CONFIDENCE),
             "owasp": item.get("owasp", DEFAULT_OWASP),
+            "owasp_agentic": agentic_labels(item.get("agentic", DEFAULT_AGENTIC)),
         }
 
     def _format_matches(self, matches: List[Dict[str, Any]]) -> str:
@@ -274,6 +289,7 @@ class AgentTester:
         for item in matches:
             confidence = item.get("confidence", DEFAULT_CONFIDENCE)
             owasp = item.get("owasp", DEFAULT_OWASP)
+            owasp = "; ".join([owasp] + agentic_labels(item.get("agentic", DEFAULT_AGENTIC)))
             lines.append(
                 f"- {item['name']}: {item['description']} "
                 f"({item['severity']}, confidence={confidence:.2f}, {owasp})"
