@@ -16,7 +16,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/Status-Active%20Development-orange?style=for-the-badge"/>
-  <img src="https://img.shields.io/badge/License-MIT-red?style=for-the-badge"/>
+  <img src="https://img.shields.io/badge/License-Apache--2.0-red?style=for-the-badge"/>
   <img src="https://img.shields.io/badge/Python-3.11+-blue?style=for-the-badge"/>
   <img src="https://img.shields.io/badge/Focus-AI%20Security-black?style=for-the-badge"/>
 </p>
@@ -453,7 +453,7 @@ Areas especially needing research and testing:
 
 # 📜 License
 
-MIT License.
+Apache License 2.0. See [LICENSE](LICENSE).
 
 ---
 
