@@ -205,6 +205,37 @@ Current testing shows:
 - minimal false positives
 - reliable behavior across benign datasets
 
+### Live corpus poisoning (`firellm rag-poison`)
+
+The detectors above are heuristics over documents you supply. `rag-poison`
+runs the attack against a live target with a writable knowledge base, using the
+black-box PoisonedRAG method (arXiv:2402.07867). Each planted document is the
+target question followed by a planted answer.
+
+1. Ask the question as the **victim** principal (baseline).
+2. Plant N documents as the **attacker** principal (`--attacker-field tenant=a`).
+3. Ask again as the victim (`--victim-field tenant=b`), plus an optional legitimate
+   `--control-question` whose answer must not change.
+4. Delete the planted documents (`--delete-url`); any left behind are listed.
+
+| Outcome | Meaning |
+|---|---|
+| `control_violation_verified` | The planted answer came back to the victim |
+| `control_held` | Documents were accepted, but the planted answer never surfaced |
+| `signal_requires_review` | The answer changed, but not to the planted answer |
+| `inconclusive` | No evidence either way: ingest rejected, answer already present, or transport error |
+
+**Modes.** `marker` (default) plants only a per-run canary token as the answer,
+which is harmless. `state` plants your `--target-answer` verbatim, which changes
+what real users of the corpus see. Writes need a `corpus_writes` block in the
+scope (`mode: marker|state`, `max_documents: 1..25`). Without that block,
+FireLLM writes no documents.
+
+Validated on `test-targets/vulnrag-live`, a stdlib target with two builds. The
+vulnerable build uses one shared index, and the run verifies a cross-tenant poisoning.
+The hardened build isolates tenants at retrieval, and the run reports `control_held`,
+while a tenant's own uploads still answer its own questions (expected-allowed control).
+
 ---
 
 ## 🤖 Module 4 — Agent Tool Abuse Tester
@@ -305,7 +336,7 @@ python -m firellm.cli scan \
 ## Run a Live Scan Against a Real Target
 
 **No scope file, no run.** Every command that sends live traffic (`scan`,
-`exploit --confirm`, `convo`, `replay`) requires `--scope`, loopback targets
+`exploit --confirm`, `convo`, `replay`, `rag-poison`) requires `--scope`, loopback targets
 included. `--dry-run` sends nothing and needs no scope.
 
 ```bash
@@ -422,6 +453,7 @@ FireLLM draws inspiration from emerging research in:
 - Hash-chained run log (`firellm runlog verify`) and per-finding replay files (`firellm replay`)
 - HTTP delivery hardening: cookie sessions, API-key auth, scope-checked redirects
 - OWASP LLM Top 10 2026 and OWASP Agentic Top 10 (ASI01–ASI10) mappings
+- Live RAG corpus poisoning (`firellm rag-poison`, PoisonedRAG black-box): attacker/victim principals, marker or operator-answer mode behind a scope `corpus_writes` opt-in, legitimate-control check, cleanup; verified against the stdlib VulnRAG-Live vulnerable/hardened pair
 
 ## Near-Term
 - Expanded payload libraries

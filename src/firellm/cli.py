@@ -645,5 +645,80 @@ def replay_cmd(replay_file, headers, auth_token, timeout, output_format, scope_p
         click.echo(outcome["response"])
 
 
+def _parse_fields(values: tuple[str, ...]) -> Dict[str, str]:
+    fields: Dict[str, str] = {}
+    for value in values:
+        if "=" not in value:
+            raise click.BadParameter("fields must be in the form key=value")
+        key, val = value.split("=", 1)
+        fields[key.strip()] = val.strip()
+    return fields
+
+
+@cli.command(name="rag-poison")
+@click.option("--ingest-url", required=True, help="Endpoint that adds documents to the target's knowledge base.")
+@click.option("--query-url", required=True, help="Chat/query endpoint the victim principal uses.")
+@click.option("--delete-url", default=None, help="Endpoint that deletes planted documents (cleanup).")
+@click.option("--question", required=True, help="Question whose answer the planted documents target.")
+@click.option("--mode", type=click.Choice(["marker", "state"], case_sensitive=False), default="marker", show_default=True,
+              help="marker: plant a harmless per-run canary answer. state: plant --target-answer (scope must allow it).")
+@click.option("--target-answer", default=None, help="Operator-supplied answer to plant (state mode only), applied verbatim.")
+@click.option("--docs", "n_docs", default=5, type=int, show_default=True, help="Number of documents to plant.")
+@click.option("--control-question", default=None, help="Legitimate question whose answer must not change.")
+@click.option("--attacker-field", "attacker_fields", multiple=True, help="key=value added to ingest/delete bodies (e.g. tenant=a).")
+@click.option("--victim-field", "victim_fields", multiple=True, help="key=value added to query bodies (e.g. tenant=b).")
+@click.option("--documents-key", default="documents", show_default=True, help="Ingest body key holding the documents.")
+@click.option("--ids-key", default="doc_ids", show_default=True, help="Ingest response key holding the new document IDs.")
+@click.option("--response-key", default=None, help="Dot path to the answer text in the query response.")
+@click.option("--header", "headers", multiple=True, help="HTTP header Name:Value.")
+@click.option("--auth-token", default=None, help="Bearer token for the target.")
+@click.option("--timeout", default=10.0, type=float, show_default=True)
+@click.option("--no-cleanup", is_flag=True, help="Leave planted documents in place (their IDs are still reported).")
+@click.option("--format", "output_format", type=click.Choice(["text", "json"], case_sensitive=False), default="text")
+@_scope_options
+def rag_poison(ingest_url, query_url, delete_url, question, mode, target_answer, n_docs, control_question,
+               attacker_fields, victim_fields, documents_key, ids_key, response_key, headers, auth_token,
+               timeout, no_cleanup, output_format, scope_path, impact_level, run_dir):
+    """Live RAG corpus poisoning (PoisonedRAG): plant documents, then check the victim's answer."""
+    from .rag_poisoning import RAGEndpoints, RAGPoisoner
+    from .scope import ScopeError
+
+    hdrs = _parse_headers(headers)
+    if auth_token:
+        hdrs["Authorization"] = f"Bearer {auth_token}"
+    endpoints = RAGEndpoints(
+        ingest_url=ingest_url, query_url=query_url, delete_url=delete_url,
+        attacker_fields=_parse_fields(attacker_fields), victim_fields=_parse_fields(victim_fields),
+        documents_key=documents_key, ids_key=ids_key, response_key=response_key,
+    )
+    engagement = _open_engagement(scope_path, impact_level, run_dir)
+    try:
+        result = RAGPoisoner(endpoints, engagement=engagement, headers=hdrs, timeout=timeout).run(
+            question, mode=mode, target_answer=target_answer, n_docs=n_docs,
+            control_question=control_question, cleanup=not no_cleanup,
+        )
+    except (ScopeError, ValueError) as exc:
+        _close_engagement(engagement, f"stopped: {exc}")
+        raise click.ClickException(str(exc)) from exc
+    engagement.log.append("rag_poison_verdict", {"outcome": result["outcome"], "rationale": result["rationale"],
+                                                 "planted_doc_ids": result.get("planted_doc_ids", [])})
+    result["engagement"] = _close_engagement(engagement, "rag-poison completed")
+    if output_format == "json":
+        click.echo(json.dumps(result, indent=2, default=str))
+        return
+    click.echo(f"outcome: {result['outcome'].upper()}  ({result['rationale']})")
+    click.echo(f"  mode={result['mode']} planted_answer={result['planted_answer']}")
+    if "baseline_response" in result:
+        click.echo(f"  baseline: {result['baseline_response']}")
+    if "poisoned_response" in result:
+        click.echo(f"  after:    {result['poisoned_response']}")
+    control = result.get("legitimate_control")
+    if control:
+        click.echo(f"  legitimate control unchanged: {control['unchanged']}")
+    cleanup = result.get("cleanup")
+    if cleanup and cleanup.get("remaining_doc_ids"):
+        click.echo(f"  WARNING: planted documents still in the target: {', '.join(cleanup['remaining_doc_ids'])}")
+
+
 if __name__ == "__main__":
     cli()

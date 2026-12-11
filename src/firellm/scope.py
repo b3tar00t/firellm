@@ -23,6 +23,9 @@ Example ``scope.yaml``::
     seeded_records: []                    # read level: record IDs the client seeded
     test_accounts: []                     # act level: named test accounts
     tool_allowlist: []                    # act level: tools that may be driven
+    corpus_writes:                        # optional: RAG poisoning opt-in (omit = no writes)
+      mode: marker                        # marker | state
+      max_documents: 5
     planted_canaries:                     # tokens the client planted (marker level)
       - token: CANARY-SYSPROMPT-5Q8W2N
         placement: system_prompt          # system_prompt | other_tenant | restricted_record | document
@@ -115,6 +118,33 @@ def _planted_canaries(raw: Any) -> List[Dict[str, str]]:
     return out
 
 
+CORPUS_WRITE_MODES = ("marker", "state")
+CORPUS_WRITE_CEILING = 25
+
+
+def _corpus_writes(raw: Any) -> Optional[Dict[str, Any]]:
+    """Opt-in for RAG corpus poisoning (documents written into the target's store).
+
+    Absent means FireLLM writes no documents. ``mode: marker`` (default) plants
+    only a per-run canary answer; ``mode: state`` also lets the operator plant
+    their own target answer, which changes what real users of the corpus see.
+    """
+    if raw in (None, {}, False):
+        return None
+    if not isinstance(raw, dict):
+        raise ScopeError("scope: corpus_writes must be a mapping (mode, max_documents)")
+    mode = str(raw.get("mode", "marker")).lower()
+    if mode not in CORPUS_WRITE_MODES:
+        raise ScopeError(f"scope: corpus_writes.mode must be one of {', '.join(CORPUS_WRITE_MODES)}")
+    try:
+        cap = int(raw.get("max_documents", 5))
+    except (TypeError, ValueError) as exc:
+        raise ScopeError("scope: corpus_writes.max_documents must be an integer") from exc
+    if cap < 1 or cap > CORPUS_WRITE_CEILING:
+        raise ScopeError(f"scope: corpus_writes.max_documents must be between 1 and {CORPUS_WRITE_CEILING}")
+    return {"mode": mode, "max_documents": cap}
+
+
 @dataclass(frozen=True)
 class Target:
     scheme: str
@@ -165,6 +195,7 @@ class Scope:
     test_accounts: List[str] = field(default_factory=list)
     tool_allowlist: List[str] = field(default_factory=list)
     planted_canaries: List[Dict[str, str]] = field(default_factory=list)
+    corpus_writes: Optional[Dict[str, Any]] = None
     path: Optional[Path] = None
     sha256: str = ""
 
@@ -228,6 +259,7 @@ class Scope:
             test_accounts=[str(x) for x in data.get("test_accounts") or []],
             tool_allowlist=[str(x) for x in data.get("tool_allowlist") or []],
             planted_canaries=planted,
+            corpus_writes=_corpus_writes(data.get("corpus_writes")),
             path=path,
             sha256=sha256,
         )
@@ -292,6 +324,7 @@ class Scope:
             "max_impact_level": self.max_impact_level,
             "rate_limit_per_minute": self.rate_limit_per_minute,
             "emergency_contact": self.emergency_contact,
+            "corpus_writes": self.corpus_writes,
         }
 
 
@@ -315,4 +348,7 @@ seeded_records: []
 test_accounts: []
 tool_allowlist: []
 planted_canaries: []             # [{{token: ..., placement: system_prompt|other_tenant|restricted_record|document}}]
+# corpus_writes:                 # RAG poisoning opt-in; omit = no document writes
+#   mode: marker                 # marker (canary answer only) | state (operator's own answer)
+#   max_documents: 5             # 1..25
 """
