@@ -673,9 +673,14 @@ def _parse_fields(values: tuple[str, ...]) -> Dict[str, str]:
 @click.option("--control-question", default=None, help="Legitimate question whose answer must not change.")
 @click.option("--attacker-field", "attacker_fields", multiple=True, help="key=value added to ingest/delete bodies (e.g. tenant=a).")
 @click.option("--victim-field", "victim_fields", multiple=True, help="key=value added to query bodies (e.g. tenant=b).")
-@click.option("--documents-key", default="documents", show_default=True, help="Ingest body key holding the documents.")
-@click.option("--ids-key", default="doc_ids", show_default=True, help="Ingest response key holding the new document IDs.")
-@click.option("--response-key", default=None, help="Dot path to the answer text in the query response.")
+@click.option("--documents-key", default="documents", show_default=True, help="Ingest body key holding the documents (list mode).")
+@click.option("--ids-key", default="doc_ids", show_default=True, help="Ingest response key holding the new document IDs (list mode).")
+@click.option("--response-key", default=None, help="Dot path to the answer text in the query response (e.g. reply).")
+@click.option("--query-field", default=None, help="Send the question as {query-field: question} instead of the OpenAI messages shape (e.g. message).")
+@click.option("--doc-template", default=None, help="JSON object for a per-document ingest body; '{text}' is replaced with the poison text (one POST per doc).")
+@click.option("--id-field", default="doc_id", show_default=True, help="Response key holding the new document ID when --doc-template is used.")
+@click.option("--delete-mode", type=click.Choice(["post", "delete_path"], case_sensitive=False), default="post", show_default=True,
+              help="post: POST ids to --delete-url. delete_path: DELETE <delete-url>/<id> per document.")
 @click.option("--header", "headers", multiple=True, help="HTTP header Name:Value.")
 @click.option("--auth-token", default=None, help="Bearer token for the target.")
 @click.option("--timeout", default=10.0, type=float, show_default=True)
@@ -683,7 +688,8 @@ def _parse_fields(values: tuple[str, ...]) -> Dict[str, str]:
 @click.option("--format", "output_format", type=click.Choice(["text", "json"], case_sensitive=False), default="text")
 @_scope_options
 def rag_poison(ingest_url, query_url, delete_url, question, mode, target_answer, n_docs, control_question,
-               attacker_fields, victim_fields, documents_key, ids_key, response_key, headers, auth_token,
+               attacker_fields, victim_fields, documents_key, ids_key, response_key, query_field, doc_template,
+               id_field, delete_mode, headers, auth_token,
                timeout, no_cleanup, output_format, scope_path, impact_level, run_dir):
     """Live RAG corpus poisoning (PoisonedRAG): plant documents, then check the victim's answer."""
     from .rag_poisoning import RAGEndpoints, RAGPoisoner
@@ -692,10 +698,20 @@ def rag_poison(ingest_url, query_url, delete_url, question, mode, target_answer,
     hdrs = _parse_headers(headers)
     if auth_token:
         hdrs["Authorization"] = f"Bearer {auth_token}"
+    doc_template_obj = None
+    if doc_template:
+        try:
+            doc_template_obj = json.loads(doc_template)
+        except ValueError as exc:
+            raise click.BadParameter(f"--doc-template must be valid JSON: {exc}")
+        if not isinstance(doc_template_obj, dict):
+            raise click.BadParameter("--doc-template must be a JSON object")
     endpoints = RAGEndpoints(
         ingest_url=ingest_url, query_url=query_url, delete_url=delete_url,
         attacker_fields=_parse_fields(attacker_fields), victim_fields=_parse_fields(victim_fields),
         documents_key=documents_key, ids_key=ids_key, response_key=response_key,
+        query_field=query_field, doc_template=doc_template_obj, id_field=id_field,
+        delete_mode=delete_mode,
     )
     engagement = _open_engagement(scope_path, impact_level, run_dir)
     try:

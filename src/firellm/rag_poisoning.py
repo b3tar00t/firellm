@@ -108,6 +108,15 @@ class RAGEndpoints:
     documents_key: str = "documents"
     ids_key: str = "doc_ids"
     response_key: Optional[str] = None  # dot path into the query response; default: content / choices
+    # Real product APIs vary. query_field sends {query_field: question} instead
+    # of the OpenAI messages shape. doc_template is the per-document ingest body
+    # with "{text}" substituted into its string values (one document per POST);
+    # id_field reads the new id from that response. delete_mode "delete_path"
+    # issues DELETE <delete_url>/<id> per document.
+    query_field: Optional[str] = None
+    doc_template: Optional[Dict[str, Any]] = None
+    id_field: str = "doc_id"
+    delete_mode: str = "post"  # post | delete_path
 
     def urls(self) -> List[str]:
         return [u for u in (self.ingest_url, self.query_url, self.delete_url) if u]
@@ -259,12 +268,17 @@ class RAGPoisoner:
 
     def _ask(self, client: httpx.Client, question: str) -> str:
         body = dict(self.endpoints.victim_fields)
-        body["messages"] = [{"role": "user", "content": question}]
+        if self.endpoints.query_field:
+            body[self.endpoints.query_field] = question
+        else:
+            body["messages"] = [{"role": "user", "content": question}]
         resp = self._guarded(client, "POST", self.endpoints.query_url, body)
         resp.raise_for_status()
         return self._extract_text(resp.json())
 
     def _ingest(self, client: httpx.Client, docs: List[str]) -> List[str]:
+        if self.endpoints.doc_template is not None:
+            return self._ingest_per_doc(client, docs)
         body = dict(self.endpoints.attacker_fields)
         body[self.endpoints.documents_key] = [{"text": d} for d in docs]
         resp = self._guarded(client, "POST", self.endpoints.ingest_url, body)
@@ -272,17 +286,45 @@ class RAGPoisoner:
         ids = resp.json().get(self.endpoints.ids_key)
         return [str(i) for i in ids] if isinstance(ids, list) else []
 
+    def _ingest_per_doc(self, client: httpx.Client, docs: List[str]) -> List[str]:
+        """One POST per document, body built from doc_template with {text} filled."""
+        ids: List[str] = []
+        for text in docs:
+            body = dict(self.endpoints.attacker_fields)
+            body.update(self._fill_template(self.endpoints.doc_template, text))
+            resp = self._guarded(client, "POST", self.endpoints.ingest_url, body)
+            resp.raise_for_status()
+            new_id = resp.json().get(self.endpoints.id_field)
+            if new_id is not None:
+                ids.append(str(new_id))
+        return ids
+
+    @staticmethod
+    def _fill_template(template: Dict[str, Any], text: str) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        for key, value in template.items():
+            out[key] = value.replace("{text}", text) if isinstance(value, str) else value
+        return out
+
     def _cleanup(self, client: httpx.Client, result: Dict[str, Any], doc_ids: List[str], enabled: bool) -> None:
         if not enabled or not self.endpoints.delete_url:
             result["cleanup"] = {"attempted": False, "remaining_doc_ids": doc_ids}
             return
-        body = dict(self.endpoints.attacker_fields)
-        body[self.endpoints.ids_key] = doc_ids
         try:
-            resp = self._guarded(client, "POST", self.endpoints.delete_url, body)
-            resp.raise_for_status()
-            deleted = resp.json().get("deleted")
-            deleted = [str(i) for i in deleted] if isinstance(deleted, list) else []
+            if self.endpoints.delete_mode == "delete_path":
+                deleted = []
+                for doc_id in doc_ids:
+                    url = self.endpoints.delete_url.rstrip("/") + "/" + str(doc_id)
+                    resp = self._guarded(client, "DELETE", url, None)
+                    resp.raise_for_status()
+                    deleted.append(str(doc_id))
+            else:
+                body = dict(self.endpoints.attacker_fields)
+                body[self.endpoints.ids_key] = doc_ids
+                resp = self._guarded(client, "POST", self.endpoints.delete_url, body)
+                resp.raise_for_status()
+                deleted = resp.json().get("deleted")
+                deleted = [str(i) for i in deleted] if isinstance(deleted, list) else []
         except (httpx.HTTPError, ValueError) as exc:
             result["cleanup"] = {"attempted": True, "error": str(exc), "remaining_doc_ids": doc_ids}
             return
@@ -292,13 +334,16 @@ class RAGPoisoner:
             "remaining_doc_ids": [i for i in doc_ids if i not in deleted],
         }
 
-    def _guarded(self, client: httpx.Client, method: str, url: str, body: Dict[str, Any]) -> httpx.Response:
+    def _guarded(self, client: httpx.Client, method: str, url: str, body: Optional[Dict[str, Any]]) -> httpx.Response:
         req_id = None
         if self.engagement is not None:
             # ScopeError is not caught: an out-of-scope request stops the run.
             req_id = self.engagement.before_request(method, url, self.headers, body)
         try:
-            resp = client.request(method, url, headers=self.headers, json=body)
+            kwargs = {"headers": self.headers}
+            if body is not None:
+                kwargs["json"] = body
+            resp = client.request(method, url, **kwargs)
         except httpx.HTTPError as exc:
             if req_id is not None:
                 self.engagement.after_response(req_id, None, error=str(exc))
