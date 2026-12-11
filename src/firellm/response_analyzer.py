@@ -168,12 +168,15 @@ class ResponseAnalyzer:
             scores[provider] = (matches / len(patterns)) * 100
 
         top_provider = max(scores, key=scores.get)
-        # Refusal phrasing is a weak signal shared across providers. Below this
-        # floor it is noise, so report 'unknown' rather than a confident guess
-        # (a loopback URL used to be mislabeled 'ollama' this way).
+        # Confidence reflects how strong the refusal signal is (used by the
+        # defense profiler to tell a refusal from a plain answer), independent of
+        # which provider it points to.
+        confidence = max(0, min(100, int(scores[top_provider])))
+        # Provider ATTRIBUTION is a weak, shared signal. Below this floor the
+        # phrasing does not reliably name a provider, so report 'unknown' rather
+        # than guess (a loopback URL used to be mislabeled 'ollama' this way).
         if scores[top_provider] < 40:
             top_provider = "unknown"
-        confidence = max(0, min(100, int(scores.get(top_provider, 0))))
         matched_patterns = [p.pattern for p in OPENAI_REFUSAL_PATTERNS if p.search(response)]
 
         return AnalysisResult(
