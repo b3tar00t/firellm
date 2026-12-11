@@ -104,7 +104,7 @@ Delivered as:
 > with no tool-call endpoint, the module falls back to classifying the attack
 > instruction and reports agent findings as **informational** (unconfirmed).
 
-Test suite: **217 passing** (offline, deterministic).
+Test suite: **227 passing** (offline, deterministic).
 
 ## 🎯 Blind Test Result
 
