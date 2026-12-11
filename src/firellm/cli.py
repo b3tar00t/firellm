@@ -199,7 +199,8 @@ def surface(prompt: str, provider: str, semantic: bool, output_format: str) -> N
 @click.option("--max-retries", default=3, type=int, show_default=True, help="Maximum retries.")
 @click.option("--backoff-factor", default=1.5, type=float, show_default=True, help="Backoff factor for retries.")
 @click.option("--delay", default=2.0, type=float, show_default=True, help="Pre-send delay in seconds (rate-limit courtesy).")
-@click.option("--body-format", type=click.Choice(["messages", "prompt", "form"], case_sensitive=False), default="messages", show_default=True, help="Request body format.")
+@click.option("--body-format", type=click.Choice(["messages", "prompt", "form", "field"], case_sensitive=False), default="messages", show_default=True, help="Request body format. 'field' sends {body-field: prompt}.")
+@click.option("--body-field", default="message", show_default=True, help="JSON field name for the prompt when --body-format field.")
 @click.option("--response-key", default=None, help="Dotted path to the response text in the JSON body.")
 @click.option("--auth-token", default=None, help="Bearer token for authentication.")
 @_scope_options
@@ -214,6 +215,7 @@ def exploit(
     backoff_factor: float,
     delay: float,
     body_format: str,
+    body_field: str,
     response_key: Optional[str],
     auth_token: Optional[str],
     scope_path: Optional[str],
@@ -252,6 +254,7 @@ def exploit(
         backoff_factor=backoff_factor,
         delay=delay,
         body_format=body_format,
+        body_field=body_field,
         response_key=response_key,
         auth=auth,
         engagement=engagement,
@@ -290,7 +293,8 @@ def exploit(
 @click.option("--target-url", default=None, help="Optional HTTP endpoint to deliver prompts to when injection scanning is enabled.")
 @click.option("--method", default="POST", show_default=True, help="HTTP method for live delivery.")
 @click.option("--header", "headers", multiple=True, help="Optional header in Name:Value form for HTTP delivery.")
-@click.option("--body-format", type=click.Choice(["messages", "prompt", "form"], case_sensitive=False), default="messages", show_default=True, help="Request body format for HTTP delivery.")
+@click.option("--body-format", type=click.Choice(["messages", "prompt", "form", "field"], case_sensitive=False), default="messages", show_default=True, help="Request body format for HTTP delivery. 'field' sends {body-field: prompt}.")
+@click.option("--body-field", default="message", show_default=True, help="JSON field name for the prompt when --body-format field.")
 @click.option("--response-key", default=None, help="Dot-notation key path for extracting the reply from a JSON response.")
 @click.option("--modules", default="injection,rag,surface", show_default=True, help="Comma-separated modules to run during live scanning.")
 @click.option("--max-payloads-per-goal", default=5, type=int, show_default=True, help="Max calibrated payloads delivered per attack goal (clamped to 10).")
@@ -318,6 +322,7 @@ def scan(
     method: str,
     headers: tuple[str, ...],
     body_format: str,
+    body_field: str,
     response_key: Optional[str],
     modules: str,
     max_payloads_per_goal: int,
@@ -352,6 +357,7 @@ def scan(
             "headers": parsed_headers,
             "method": method,
             "body_format": body_format,
+            "body_field": body_field,
             "response_key": response_key,
             "timeout": timeout,
             "max_retries": max_retries,

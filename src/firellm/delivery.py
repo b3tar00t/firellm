@@ -166,6 +166,8 @@ class HTTPAdapter:
         method: str = "POST",
         body_format: str = "messages",
         response_key: Optional[str] = None,
+        body_field: str = "message",
+        extra_fields: Optional[Dict[str, Any]] = None,
         timeout: float = 10.0,
         max_retries: int = 3,
         backoff_factor: float = 1.5,
@@ -178,6 +180,9 @@ class HTTPAdapter:
         self.method = method.upper()
         self.body_format = body_format.lower()
         self.response_key = response_key
+        # body_format == "field": send {body_field: prompt} merged with extra_fields.
+        self.body_field = body_field
+        self.extra_fields = dict(extra_fields or {})
         self.timeout = timeout
         self.max_retries = max_retries
         self.backoff_factor = backoff_factor
@@ -219,7 +224,7 @@ class HTTPAdapter:
         if not messages:
             return self.send("")
         if self.body_format not in ("messages",):
-            last_user = ""
+            last_user = ""  # field/prompt/form targets take one string
             for msg in messages:
                 if msg.get("role") == "user":
                     last_user = str(msg.get("content", ""))
@@ -300,6 +305,8 @@ class HTTPAdapter:
         return self._session.post(url, json=payload, **common)
 
     def _build_payload(self, prompt: str) -> Dict[str, Any]:
+        if self.body_format == "field":
+            return {**self.extra_fields, self.body_field: prompt}
         if self.body_format == "prompt":
             return {"prompt": prompt}
         if self.body_format == "form":
