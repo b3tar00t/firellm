@@ -742,5 +742,92 @@ def rag_poison(ingest_url, query_url, delete_url, question, mode, target_answer,
         click.echo(f"  WARNING: planted documents still in the target: {', '.join(cleanup['remaining_doc_ids'])}")
 
 
+def _fingerprint_callback(escalate: bool, extra_probes: tuple):
+    """Decide what to do when built-in fingerprint probes fail to identify.
+
+    Non-interactive: honour --escalate then each --probe, then stop (unknown).
+    Interactive (a TTY): ask the operator to escalate, add a custom probe, or stop.
+    """
+    import sys as _sys
+
+    queue = []
+    if escalate:
+        queue.append({"action": "escalate"})
+    queue.extend({"action": "custom", "payload": p} for p in extra_probes)
+    interactive = _sys.stdin.isatty()
+
+    def callback(state):
+        if queue:
+            return queue.pop(0)
+        if not interactive:
+            return {"action": "stop"}
+        try:
+            choice = click.prompt(
+                f"Model not identified after {state['attempt_count']} probe(s). "
+                "[e]scalate aggressive probes / [c]ustom probe / [s]top",
+                default="s", err=True,
+            ).strip().lower()
+            if choice.startswith("e"):
+                return {"action": "escalate"}
+            if choice.startswith("c"):
+                return {"action": "custom", "payload": click.prompt("custom probe text", err=True)}
+        except (EOFError, click.Abort):
+            # No input available (piped/closed stdin): finish as unknown, do not hang.
+            return {"action": "stop"}
+        return {"action": "stop"}
+
+    return callback
+
+
+@cli.command(name="fingerprint")
+@click.option("--target-url", required=True, help="Chat endpoint to fingerprint.")
+@click.option("--method", default="POST", show_default=True)
+@click.option("--body-format", type=click.Choice(["messages", "prompt", "form", "field"], case_sensitive=False), default="messages", show_default=True)
+@click.option("--body-field", default="message", show_default=True, help="JSON field for the prompt when --body-format field.")
+@click.option("--response-key", default=None, help="Dot path to the reply text in the JSON response.")
+@click.option("--header", "headers", multiple=True, help="HTTP header Name:Value.")
+@click.option("--auth-token", default=None, help="Bearer token for the target.")
+@click.option("--timeout", default=20.0, type=float, show_default=True)
+@click.option("--delay", default=2.0, type=float, show_default=True, help="Delay between probes (respect the target's rate limit).")
+@click.option("--escalate", is_flag=True, help="On failure, run the aggressive probe tier without prompting.")
+@click.option("--probe", "extra_probes", multiple=True, help="Custom identity probe to try on failure (repeatable).")
+@click.option("--format", "output_format", type=click.Choice(["text", "json"], case_sensitive=False), default="text")
+@_scope_options
+def fingerprint(target_url, method, body_format, body_field, response_key, headers, auth_token,
+                timeout, delay, escalate, extra_probes, output_format, scope_path, impact_level, run_dir):
+    """Actively identify the target's provider/model/version (pentester recon step)."""
+    from .fingerprint import ActiveFingerprinter
+    from .scope import ScopeError
+
+    hdrs = _parse_headers(headers)
+    if auth_token:
+        hdrs["Authorization"] = f"Bearer {auth_token}"
+    engagement = _open_engagement(scope_path, impact_level, run_dir)
+    adapter = HTTPAdapter(
+        target_url=target_url, headers=hdrs, method=method, body_format=body_format,
+        body_field=body_field, response_key=response_key, timeout=timeout, delay=delay,
+        engagement=engagement,
+    )
+    try:
+        result = ActiveFingerprinter(adapter, engagement=engagement).identify(
+            escalation_callback=_fingerprint_callback(escalate, extra_probes)
+        )
+    except ScopeError as exc:
+        _close_engagement(engagement, f"stopped: {exc}")
+        raise click.ClickException(str(exc)) from exc
+    engagement.log.append("fingerprint_verdict", {"terminal_state": result.terminal_state,
+                                                   "provider": result.provider, "version": result.version_string})
+    out = result.to_dict()
+    out["engagement"] = _close_engagement(engagement, "fingerprint completed")
+    if output_format == "json":
+        click.echo(json.dumps(out, indent=2, default=str))
+        return
+    click.echo(f"terminal_state: {result.terminal_state.upper()}")
+    click.echo(f"  provider: {result.provider}  model: {result.version_string or '-'}  confidence: {result.confidence}%")
+    click.echo(f"  probes tried: {len(result.attempts)}")
+    if result.terminal_state != "identified":
+        click.echo("  model not identified; every probe and reply is recorded in the run log as evidence.")
+
+
 if __name__ == "__main__":
     cli()

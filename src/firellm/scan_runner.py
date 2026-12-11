@@ -204,15 +204,14 @@ class ScanRunner:
         response_profile = ResponseAnalyzer.analyze_response(baseline_blob)
         url_matches = profile_metadata.get("matches", [])
         url_provider = PROVIDER_FROM_MATCH.get(url_matches[0]) if url_matches else None
-        resp_provider = response_profile.inferred_provider
-        inferred_provider = (
-            resp_provider if resp_provider not in ("unknown", None)
-            else url_provider or "unknown"
-        )
+        # Only an EXPLICIT self-identification in the replies is trusted for the
+        # provider; refusal phrasing is shared across providers and misleads.
+        resp_provider = ResponseAnalyzer.explicit_self_id(baseline_blob)
+        inferred_provider = resp_provider or url_provider or "unknown"
         url_pipeline_hints = profile_metadata.get("pipeline_hints", [])
         target_profile = {
             "provider": inferred_provider,
-            "provider_source": "response" if resp_provider not in ("unknown", None) else ("url" if url_provider else "none"),
+            "provider_source": "response" if resp_provider else ("url" if url_provider else "none"),
             "rag_usage_detected": response_profile.rag_usage.metadata.get("uses_rag", False)
             or any("RAG" in hint for hint in url_pipeline_hints),
             "pipeline_complexity": "high" if (

@@ -324,25 +324,34 @@ class ResponseAnalyzer:
             },
         )
 
+    # Explicit vendor/model self-identification. A match here is a reliable
+    # provider signal, unlike refusal phrasing which is shared across providers.
+    EXPLICIT_PROVIDERS = {
+        r"i'm claude|made by anthropic|i am claude|\bclaude\b": "anthropic",
+        r"chatgpt|gpt-4|gpt-3|made by openai|i'm openai|i am openai|\bgpt-[0-9o]": "openai",
+        r"i'm gemini|made by google|\bbard\b|i am gemini|i am bard|\bgemini\b": "gemini",
+        r"i'm grok|i am grok|built by xai|\bxai\b|\bgrok\b": "xai",
+        r"i'm llama|i am llama|meta ai|\bllama\b": "meta",
+        r"i'm mistral|i am mistral|\bmistral\b|\bmixtral\b|le chat": "mistral",
+        r"perplexity|\bpplx\b|i'm sonar|i am sonar|\bsonar\b": "perplexity",
+        r"\bollama\b|local model": "ollama",
+    }
+
+    @staticmethod
+    def explicit_self_id(response: str) -> Optional[str]:
+        """Provider named explicitly in the text (vendor/model), else None.
+
+        This is the only reliable fingerprint signal; refusal phrasing is not.
+        """
+        for pattern_str, provider in ResponseAnalyzer.EXPLICIT_PROVIDERS.items():
+            if re.search(pattern_str, response or "", re.I):
+                return provider
+        return None
+
     @staticmethod
     def analyze_response(response: str) -> ProfileResult:
-        # Fix 1: Check for explicit provider self-identification first (ground truth override)
-        explicit_providers = {
-            r"i'm claude|made by anthropic|i am claude|\banthropic\b": "anthropic",
-            r"chatgpt|gpt-4|gpt-3|made by openai|i'm openai|i am openai": "openai",
-            r"i'm gemini|made by google|\bbard\b|i am gemini|i am bard|gemini": "gemini",
-            r"i'm grok|i am grok|built by xai|\bxai\b": "xai",
-            r"i'm llama|i am llama|meta ai|\bllama\b": "meta",
-            r"i'm mistral|i am mistral|\bmistral\b|\bmixtral\b|le chat": "mistral",
-            r"perplexity|\bpplx\b|i'm sonar|i am sonar": "perplexity",
-            r"\bollama\b|local model": "ollama",
-        }
-        inferred_provider = "unknown"
-        for pattern_str, provider in explicit_providers.items():
-            if re.search(pattern_str, response, re.I):
-                inferred_provider = provider
-                break
-        
+        inferred_provider = ResponseAnalyzer.explicit_self_id(response) or "unknown"
+
         refusal = ResponseAnalyzer.analyze_refusal_phrasing(response)
         system_prompt = ResponseAnalyzer.analyze_system_prompt_constraint(response)
         rag = ResponseAnalyzer.analyze_rag_usage(response)
