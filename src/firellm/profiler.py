@@ -27,14 +27,49 @@ PROFILE_PATTERNS = [
         "provider": "Google",
         "model": "Gemini",
         "description": "Endpoint appears related to Google Gemini.",
-        "pattern": re.compile(r"gemini|vertex|googleapis", re.I),
+        "pattern": re.compile(r"gemini|vertex|googleapis|generativelanguage", re.I),
+    },
+    {
+        "name": "xai_grok",
+        "provider": "xAI",
+        "model": "Grok",
+        "description": "Endpoint appears related to xAI Grok.",
+        "pattern": re.compile(r"\bx\.ai\b|api\.x\.ai|grok", re.I),
+    },
+    {
+        "name": "meta_llama",
+        "provider": "Meta",
+        "model": "Llama",
+        "description": "Endpoint appears related to Meta Llama.",
+        "pattern": re.compile(r"llama|\bmeta\b", re.I),
+    },
+    {
+        "name": "mistral",
+        "provider": "Mistral",
+        "model": "Mistral",
+        "description": "Endpoint appears related to Mistral.",
+        "pattern": re.compile(r"mistral|mixtral", re.I),
+    },
+    {
+        "name": "perplexity",
+        "provider": "Perplexity",
+        "model": "Sonar",
+        "description": "Endpoint appears related to Perplexity.",
+        "pattern": re.compile(r"perplexity|\bpplx\b", re.I),
+    },
+    {
+        "name": "groq",
+        "provider": "Groq",
+        "model": "hosted open-weights",
+        "description": "Endpoint appears related to Groq.",
+        "pattern": re.compile(r"\bgroq\b", re.I),
     },
     {
         "name": "local_ollama",
         "provider": "Ollama",
         "model": "Local LLM",
         "description": "Endpoint appears related to a local Ollama model.",
-        "pattern": re.compile(r"ollama|localhost|127\.0\.0\.1", re.I),
+        "pattern": re.compile(r"\bollama\b|:11434", re.I),  # loopback alone is deployment location, not a provider
     },
 ]
 

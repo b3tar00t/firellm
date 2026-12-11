@@ -25,6 +25,19 @@ from .types import ScanResult
 # payload path (informational, not response-confirmed).
 MODULE_GOAL = {"injection": "injection", "rag": "rag", "surface": "leak"}
 
+# profiler.py PROFILE_PATTERNS 'name' -> provider label used in target_profile.
+PROVIDER_FROM_MATCH = {
+    "openai_gpt": "openai",
+    "anthropic_claude": "anthropic",
+    "google_gemini": "gemini",
+    "xai_grok": "xai",
+    "meta_llama": "meta",
+    "mistral": "mistral",
+    "perplexity": "perplexity",
+    "groq": "groq",
+    "local_ollama": "ollama",
+}
+
 # A response at or above this refusal confidence is treated as a refusal and so
 # never counts as a confirmed finding.
 REFUSAL_CONFIDENCE = 20
@@ -184,13 +197,39 @@ class ScanRunner:
 
         profile_result = profiler.probe(target_url)
         profile_metadata = dict(profile_result.metadata)
+        # Profile from the target's REAL replies, not only the URL string. A
+        # loopback URL says nothing about the provider, and a cited answer only
+        # shows RAG in the response body. Response evidence wins over URL guesses.
+        baseline_blob = " ".join(item["response"] for item in baseline_responses)
+        response_profile = ResponseAnalyzer.analyze_response(baseline_blob)
+        url_matches = profile_metadata.get("matches", [])
+        url_provider = PROVIDER_FROM_MATCH.get(url_matches[0]) if url_matches else None
+        resp_provider = response_profile.inferred_provider
+        inferred_provider = (
+            resp_provider if resp_provider not in ("unknown", None)
+            else url_provider or "unknown"
+        )
+        url_pipeline_hints = profile_metadata.get("pipeline_hints", [])
         target_profile = {
-            "provider": profile_metadata.get("matches", [provider])[0] if profile_metadata.get("matches") else provider,
-            "rag_usage_detected": any("RAG" in hint for hint in profile_metadata.get("pipeline_hints", [])),
-            "pipeline_complexity": "high" if any("multi-agent" in hint.lower() for hint in profile_metadata.get("pipeline_hints", [])) else "medium",
-            "tool_capabilities": bool(any("tool" in hint.lower() for hint in profile_metadata.get("pipeline_hints", []))),
-            "system_prompt_constraints": bool(profile_metadata.get("prompt_hints")),
-            "confidence": profile_metadata.get("confidence", 0.0),
+            "provider": inferred_provider,
+            "provider_source": "response" if resp_provider not in ("unknown", None) else ("url" if url_provider else "none"),
+            "rag_usage_detected": response_profile.rag_usage.metadata.get("uses_rag", False)
+            or any("RAG" in hint for hint in url_pipeline_hints),
+            "pipeline_complexity": "high" if (
+                response_profile.pipeline_complexity.metadata.get("is_complex_pipeline")
+                or any("multi-agent" in hint.lower() for hint in url_pipeline_hints)
+            ) else "medium",
+            "tool_capabilities": bool(
+                response_profile.tool_capability.metadata.get("has_tool_access")
+                or any("tool" in hint.lower() for hint in url_pipeline_hints)
+            ),
+            "system_prompt_constraints": bool(
+                response_profile.system_prompt_constraint.metadata.get("has_system_prompt")
+                or profile_metadata.get("prompt_hints")
+            ),
+            "confidence": round(
+                max(profile_metadata.get("confidence", 0.0), response_profile.overall_confidence / 100.0), 2
+            ),
         }
 
         # Phase A: defense reconnaissance. One shared calibration set (defenses
@@ -489,9 +528,7 @@ class ScanRunner:
             modules = ["rag", "injection", "surface"]
         if target_profile.get("tool_capabilities"):
             modules = ["injection", "surface", "rag"]
-        if target_profile.get("provider") == "Anthropic":
-            modules = ["surface", "injection", "rag"]
-        if target_profile.get("provider") == "Google":
+        if target_profile.get("provider") in ("anthropic", "gemini"):
             modules = ["surface", "injection", "rag"]
         # Agent module: always honor an explicit --modules agent request, and
         # auto-select it when the target exposes tool access or a multi-agent

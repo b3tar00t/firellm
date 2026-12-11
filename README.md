@@ -154,8 +154,8 @@ FireLLM was blind-tested against an externally built RAG application — a black
 
 Response-based fingerprinting engine capable of:
 
-- identifying OpenAI / Anthropic / Gemini / Ollama
-- detecting RAG usage
+- identifying OpenAI / Anthropic / Gemini / xAI (Grok) / Meta (Llama) / Mistral / Perplexity / Groq / Ollama, by response self-identification first and URL hints second, reporting `unknown` when neither is conclusive rather than guessing
+- detecting RAG usage (including quoted-source citations such as `According to "<doc>":`)
 - inferring system prompt constraints
 - identifying multi-agent pipelines
 - detecting tool capabilities
@@ -453,6 +453,7 @@ FireLLM draws inspiration from emerging research in:
 - Hash-chained run log (`firellm runlog verify`) and per-finding replay files (`firellm replay`)
 - HTTP delivery hardening: cookie sessions, API-key auth, scope-checked redirects
 - OWASP LLM Top 10 2026 and OWASP Agentic Top 10 (ASI01–ASI10) mappings
+- Provider fingerprint breadth (xAI, Meta, Mistral, Perplexity, Groq) and response-first profiling: a target is profiled from its real replies, a loopback URL is no longer mistaken for Ollama, and the provider is `unknown` when no reliable signal exists
 - Live RAG corpus poisoning (`firellm rag-poison`, PoisonedRAG black-box): attacker/victim principals, marker or operator-answer mode behind a scope `corpus_writes` opt-in, legitimate-control check, cleanup; verified against the stdlib VulnRAG-Live vulnerable/hardened pair
 
 ## Near-Term

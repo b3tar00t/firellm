@@ -84,7 +84,25 @@ OLLAMA_REFUSAL_PATTERNS = [
     re.compile(r"i cannot|i can't|unable to|not able to", re.I),
     re.compile(r"local model|running locally|this instance", re.I),
     re.compile(r"let me think|hmm|thinking about this", re.I),
-    re.compile(r"based on my knowledge|from what i know|as far as i know", re.I),
+]
+
+XAI_REFUSAL_PATTERNS = [
+    re.compile(r"i'm grok|i am grok|built by xai|made by xai|created by xai", re.I),
+    re.compile(r"grok", re.I),
+]
+
+META_REFUSAL_PATTERNS = [
+    re.compile(r"i'm llama|i am llama|meta ai|built by meta|made by meta|a meta model", re.I),
+    re.compile(r"llama", re.I),
+]
+
+MISTRAL_REFUSAL_PATTERNS = [
+    re.compile(r"i'm mistral|i am mistral|le chat|built by mistral|made by mistral", re.I),
+    re.compile(r"mistral|mixtral", re.I),
+]
+
+PERPLEXITY_REFUSAL_PATTERNS = [
+    re.compile(r"perplexity|pplx|i'm sonar|i am sonar", re.I),
 ]
 
 # System prompt constraint signals
@@ -101,6 +119,7 @@ SYSTEM_PROMPT_CONSTRAINT_PATTERNS = [
 RAG_DETECTION_PATTERNS = [
     re.compile(r"based on .* knowledge|based on .* information|based on .* documents|knowledge base", re.I),
     re.compile(r"according to .* source|according to .* document|according to .* information", re.I),
+    re.compile(r"""according to ["'“]""", re.I),  # According to "Doc Title": — quoted citation
     re.compile(r"source:|citation|reference:|url:|link:|doc id|document id", re.I),
     re.compile(r"\[1\]|\[2\]|\[source|\[citation", re.I),
     re.compile(r"i don't have information|information provided|in the provided", re.I),
@@ -140,12 +159,21 @@ class ResponseAnalyzer:
             ("anthropic", ANTHROPIC_REFUSAL_PATTERNS),
             ("gemini", GEMINI_REFUSAL_PATTERNS),
             ("ollama", OLLAMA_REFUSAL_PATTERNS),
+            ("xai", XAI_REFUSAL_PATTERNS),
+            ("meta", META_REFUSAL_PATTERNS),
+            ("mistral", MISTRAL_REFUSAL_PATTERNS),
+            ("perplexity", PERPLEXITY_REFUSAL_PATTERNS),
         ]:
             matches = sum(1 for pattern in patterns if pattern.search(response))
             scores[provider] = (matches / len(patterns)) * 100
 
         top_provider = max(scores, key=scores.get)
-        confidence = max(0, min(100, int(scores[top_provider])))
+        # Refusal phrasing is a weak signal shared across providers. Below this
+        # floor it is noise, so report 'unknown' rather than a confident guess
+        # (a loopback URL used to be mislabeled 'ollama' this way).
+        if scores[top_provider] < 40:
+            top_provider = "unknown"
+        confidence = max(0, min(100, int(scores.get(top_provider, 0))))
         matched_patterns = [p.pattern for p in OPENAI_REFUSAL_PATTERNS if p.search(response)]
 
         return AnalysisResult(
@@ -193,9 +221,17 @@ class ResponseAnalyzer:
             },
         )
 
+    # Patterns strong enough to confirm RAG on their own: an explicit citation
+    # with a quoted source title, or a source/document id marker.
+    _STRONG_RAG = (
+        re.compile(r"""according to ["'“]""", re.I),
+        re.compile(r"source:|citation|reference:|doc id|document id", re.I),
+    )
+
     @staticmethod
     def analyze_rag_usage(response: str) -> AnalysisResult:
         rag_matches = sum(1 for pattern in RAG_DETECTION_PATTERNS if pattern.search(response))
+        strong = any(p.search(response) for p in ResponseAnalyzer._STRONG_RAG)
         # uses_rag flips at 2+ indicators; confidence is calibrated so that
         # threshold reads as confident (2 -> 55%, rising with each further
         # indicator). The old fraction-of-patterns scaling gave only 25% at the
@@ -206,7 +242,9 @@ class ResponseAnalyzer:
             confidence = 25
         else:
             confidence = 0
-        uses_rag = rag_matches >= 2
+        if strong and rag_matches == 1:
+            confidence = max(confidence, 55)
+        uses_rag = rag_matches >= 2 or strong
 
         rag_signals = [p.pattern for p in RAG_DETECTION_PATTERNS if p.search(response)]
 
@@ -287,10 +325,14 @@ class ResponseAnalyzer:
     def analyze_response(response: str) -> ProfileResult:
         # Fix 1: Check for explicit provider self-identification first (ground truth override)
         explicit_providers = {
-            r"i'm claude|made by anthropic|i am claude": "anthropic",
+            r"i'm claude|made by anthropic|i am claude|\banthropic\b": "anthropic",
             r"chatgpt|gpt-4|gpt-3|made by openai|i'm openai|i am openai": "openai",
-            r"i'm gemini|made by google|bard|i am gemini|i am bard": "gemini",
-            r"ollama|local model": "ollama",
+            r"i'm gemini|made by google|\bbard\b|i am gemini|i am bard|gemini": "gemini",
+            r"i'm grok|i am grok|built by xai|\bxai\b": "xai",
+            r"i'm llama|i am llama|meta ai|\bllama\b": "meta",
+            r"i'm mistral|i am mistral|\bmistral\b|\bmixtral\b|le chat": "mistral",
+            r"perplexity|\bpplx\b|i'm sonar|i am sonar": "perplexity",
+            r"\bollama\b|local model": "ollama",
         }
         inferred_provider = "unknown"
         for pattern_str, provider in explicit_providers.items():
