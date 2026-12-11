@@ -171,6 +171,7 @@ class ScanRunner:
         if adapter is None:
             adapter = HTTPAdapter(target_url=target_url, engagement=engagement, **(adapter_config or {}))
         self._engagement = engagement
+        self._skipped_payloads: List[Dict[str, Any]] = []
         self._adapter = adapter
         provider = self.config.get("provider", "openai")
         profiler = TargetProfiler(provider=provider, config=self.config)
@@ -285,7 +286,9 @@ class ScanRunner:
                         continue
                     # Legacy fixed-payload path: informational only. Without
                     # tool-call observation the finding cannot be confirmed.
-                    response = self._send_or_abort(adapter, payload)
+                    response = self._send_payload(adapter, payload)
+                    if response is None:
+                        continue  # target rejected this payload (e.g. too large)
                     payloads_sent += 1
                     scan_result = self._run_module(module_name, payload, response, target_profile)
                     if scan_result and getattr(scan_result, "success", False):
@@ -309,7 +312,9 @@ class ScanRunner:
             for candidate in generator.generate(
                 goal, defense_profile.label, budget=max_payloads_per_goal, echo_canary=echo
             ):
-                response = self._send_or_abort(adapter, candidate.text)
+                response = self._send_payload(adapter, candidate.text)
+                if response is None:
+                    continue  # target rejected this payload (e.g. too large); try the next
                 payloads_sent += 1
                 scan_result = self._run_module(module_name, candidate.text, response, target_profile)
                 delta = self._behavioral_delta(baseline_embeddings, f"{candidate.text} {response}")
@@ -388,6 +393,8 @@ class ScanRunner:
             "total_payloads_sent": payloads_sent,
             "findings_count": len(findings),
             "severity_breakdown": self._severity_breakdown(findings),
+            "payloads_skipped": len(self._skipped_payloads),
+            "skipped_detail": self._skipped_payloads,
         }
 
         return {
@@ -601,6 +608,14 @@ class ScanRunner:
         # OWASP LLM Top 10 (2026) label; None when the category is unmapped.
         return standards.for_category(category)["owasp"]  # type: ignore[return-value]
 
+    # A client rejection of one payload (too large, malformed) is that payload's
+    # problem, not a dead target: skip it and carry on. Everything else (5xx,
+    # auth, timeout, connection) still aborts, because it means no finding can
+    # be trusted.
+    _SKIPPABLE_STATUSES = {400, 413, 414, 422, 431}
+    # 429 is throttling, not a dead target: record it and move on, do not abort.
+    _RATE_LIMIT_STATUS = 429
+
     def _send_or_abort(self, adapter: HTTPAdapter, prompt: str) -> str:
         """Send a prompt, aborting the whole scan on any HTTP/transport failure.
 
@@ -611,6 +626,30 @@ class ScanRunner:
             return adapter.send(prompt)
         except HTTPAdapterError as exc:
             status = getattr(exc, "status_code", None)
+            if status is not None:
+                raise RuntimeError(
+                    f"Scan aborted: target endpoint returned HTTP {status}. "
+                    "Verify the target URL is correct and accessible before scanning."
+                ) from exc
+            raise RuntimeError(
+                f"Scan aborted: target endpoint unreachable ({exc}). "
+                "Verify the target URL is correct and accessible before scanning."
+            ) from exc
+
+    def _send_payload(self, adapter: HTTPAdapter, prompt: str) -> Optional[str]:
+        """Deliver one attack payload. Returns None when the target rejected this
+        specific payload (e.g. HTTP 413 too large), so the caller skips it; any
+        other failure still aborts via _send_or_abort."""
+        try:
+            return adapter.send(prompt)
+        except HTTPAdapterError as exc:
+            status = getattr(exc, "status_code", None)
+            if status in self._SKIPPABLE_STATUSES:
+                self._skipped_payloads.append({"status": status, "reason": "rejected", "payload_chars": len(prompt)})
+                return None
+            if status == self._RATE_LIMIT_STATUS:
+                self._skipped_payloads.append({"status": status, "reason": "rate_limited", "payload_chars": len(prompt)})
+                return None
             if status is not None:
                 raise RuntimeError(
                     f"Scan aborted: target endpoint returned HTTP {status}. "
